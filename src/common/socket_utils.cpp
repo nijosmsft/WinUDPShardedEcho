@@ -14,6 +14,8 @@
 
 #include "socket_utils.hpp"
 
+#include <sstream>
+
 #pragma comment(lib, "ws2_32.lib")
 
 // SOCKET_PROCESSOR_AFFINITY may not be defined in older SDKs
@@ -203,12 +205,65 @@ void set_thread_affinity(uint32_t processor_id) {
 /**
  * @brief Return the number of logical processors available to the system.
  *
- * @return Number of logical processors.
+ * Uses GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) so that all processor
+ * groups are counted on multi-socket / >64-core systems.
+ *
+ * @return Total number of logical processors across all processor groups.
  */
 uint32_t get_processor_count() {
-    SYSTEM_INFO sys_info;
-    GetSystemInfo(&sys_info);
-    return sys_info.dwNumberOfProcessors;
+    DWORD count = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (count == 0) {
+        // Fallback to single-group count
+        SYSTEM_INFO sys_info;
+        GetSystemInfo(&sys_info);
+        return sys_info.dwNumberOfProcessors;
+    }
+    return static_cast<uint32_t>(count);
+}
+
+/**
+ * @brief Parse a comma-separated string of CPU IDs into a set.
+ */
+std::set<uint32_t> parse_cpu_set(const std::string& csv) {
+    std::set<uint32_t> result;
+    if (csv.empty()) return result;
+    std::istringstream ss(csv);
+    std::string token;
+    while (std::getline(ss, token, ',')) {
+        // Trim whitespace
+        size_t start = token.find_first_not_of(" \t");
+        if (start == std::string::npos) continue;
+        size_t end = token.find_last_not_of(" \t");
+        token = token.substr(start, end - start + 1);
+        if (token.empty()) continue;
+        char* endptr = nullptr;
+        unsigned long val = std::strtoul(token.c_str(), &endptr, 10);
+        if (endptr != token.c_str()) {
+            result.insert(static_cast<uint32_t>(val));
+        }
+    }
+    return result;
+}
+
+/**
+ * @brief Build a filtered list of CPU IDs, skipping those in ignore_cpus.
+ *
+ * When cpu_base is non-zero, only CPUs with ID >= cpu_base are considered.
+ */
+std::vector<uint32_t> build_cpu_list(uint32_t num_processors, uint32_t num_workers,
+                                     const std::set<uint32_t>& ignore_cpus,
+                                     uint32_t cpu_base) {
+    std::vector<uint32_t> cpus;
+    for (uint32_t i = cpu_base; i < num_processors; ++i) {
+        if (ignore_cpus.count(i) == 0) {
+            cpus.push_back(i);
+        }
+    }
+    // If num_workers is specified (non-zero) and smaller than available, truncate
+    if (num_workers > 0 && num_workers < static_cast<uint32_t>(cpus.size())) {
+        cpus.resize(num_workers);
+    }
+    return cpus;
 }
 
 /**
@@ -219,12 +274,22 @@ uint32_t get_processor_count() {
  * @param family AF_INET or AF_INET6.
  * @throws socket_exception on failure.
  */
-void bind_socket(const unique_socket& sock, uint16_t port, int family) {
+void bind_socket(const unique_socket& sock, uint16_t port, int family,
+                 const std::string& local_ip) {
     if (family == AF_INET) {
         sockaddr_in addr = {};
         addr.sin_family = family;
-        addr.sin_addr.s_addr = INADDR_ANY;
         addr.sin_port = htons(port);
+
+        if (!local_ip.empty()) {
+            if (InetPtonA(AF_INET, local_ip.c_str(), &addr.sin_addr) != 1) {
+                throw socket_exception(
+                    std::format("Invalid local IPv4 address '{}': {}", local_ip,
+                                get_last_error_message()));
+            }
+        } else {
+            addr.sin_addr.s_addr = INADDR_ANY;
+        }
 
         if (bind(sock.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
             throw socket_exception(std::format("bind failed: {}", get_last_error_message()));
@@ -232,8 +297,18 @@ void bind_socket(const unique_socket& sock, uint16_t port, int family) {
     } else if (family == AF_INET6) {
         sockaddr_in6 addr6 = {};
         addr6.sin6_family = family;
-        addr6.sin6_addr = in6addr_any;
         addr6.sin6_port = htons(port);
+
+        if (!local_ip.empty()) {
+            if (InetPtonA(AF_INET6, local_ip.c_str(), &addr6.sin6_addr) != 1) {
+                throw socket_exception(
+                    std::format("Invalid local IPv6 address '{}': {}", local_ip,
+                                get_last_error_message()));
+            }
+        } else {
+            addr6.sin6_addr = in6addr_any;
+        }
+
         if (bind(sock.get(), reinterpret_cast<sockaddr*>(&addr6), sizeof(addr6)) == SOCKET_ERROR) {
             throw socket_exception(std::format("bind failed: {}", get_last_error_message()));
         }
@@ -343,6 +418,35 @@ int send_sync(const unique_socket& sock, const char* data, size_t len, const soc
         throw socket_exception(std::format("sendto failed: {}", get_last_error_message()));
     }
     return sent;
+}
+
+/**
+ * @brief Post an asynchronous send (WSASendTo) using data already in `ctx->buffer`.
+ *
+ * This is the zero-copy variant of `post_send`: the caller has already placed
+ * the payload into `ctx->buffer`, so no `memcpy` is performed.
+ */
+void post_send_inplace(const unique_socket& sock, io_context* ctx, size_t len,
+                       const sockaddr* dest_addr, int dest_addr_len) {
+    ctx->operation = io_operation_type::send;
+    ctx->wsa_buf.buf = ctx->buffer.data();
+    ctx->wsa_buf.len = static_cast<ULONG>(len);
+
+    // Reset OVERLAPPED structure
+    std::memset(static_cast<OVERLAPPED*>(ctx), 0, sizeof(OVERLAPPED));
+
+    DWORD bytes_sent = 0;
+
+    int result = WSASendTo(sock.get(), &ctx->wsa_buf, 1, &bytes_sent, 0, dest_addr, dest_addr_len,
+                           ctx, nullptr);
+
+    if (result == SOCKET_ERROR) {
+        int error = WSAGetLastError();
+        if (error != WSA_IO_PENDING) {
+            throw socket_exception(
+                std::format("WSASendTo failed: {} ({})", get_last_error_message(), error));
+        }
+    }
 }
 
 /**

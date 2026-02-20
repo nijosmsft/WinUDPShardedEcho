@@ -32,6 +32,7 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -62,7 +63,7 @@ constexpr size_t MAX_PAYLOAD_SIZE = MAX_PACKET_SIZE - HEADER_SIZE;
 
 // Shared configuration constants
 /// Number of simultaneous outstanding asynchronous I/O operations per socket.
-constexpr size_t OUTSTANDING_OPS = 16;  // Number of outstanding I/O operations per socket
+constexpr size_t OUTSTANDING_OPS = 64;  // Number of outstanding I/O operations per socket
 /// Timeout in milliseconds used when polling an IOCP for events.
 constexpr DWORD IOCP_TIMEOUT_MS = 10;  // IOCP polling timeout in milliseconds
 /// Timeout used specifically during shutdown checks on the IOCP.
@@ -195,11 +196,36 @@ void set_thread_affinity(uint32_t processor_id);
 uint32_t get_processor_count();
 
 /**
+ * @brief Parse a comma-separated string of CPU IDs into a set.
+ *
+ * Example: "0,5,41" returns {0, 5, 41}.
+ * Empty or whitespace-only input returns an empty set.
+ */
+std::set<uint32_t> parse_cpu_set(const std::string& csv);
+
+/**
+ * @brief Build a list of CPU IDs to use, excluding ignored CPUs.
+ *
+ * @param num_processors Total logical processors on the system.
+ * @param num_workers Desired number of workers (0 means all available after filtering).
+ * @param ignore_cpus Set of CPU IDs to skip.
+ * @param cpu_base Starting CPU ID (only CPUs >= cpu_base are considered). Default 0.
+ * @return Vector of CPU IDs to use.
+ */
+std::vector<uint32_t> build_cpu_list(uint32_t num_processors, uint32_t num_workers,
+                                     const std::set<uint32_t>& ignore_cpus,
+                                     uint32_t cpu_base = 0);
+
+/**
  * @brief Bind a UDP socket to the given port and address family.
+ *
+ * When @p local_ip is non-empty the socket is bound to that specific local
+ * address instead of INADDR_ANY / in6addr_any.
  *
  * Throws `socket_exception` on failure.
  */
-void bind_socket(const unique_socket& sock, uint16_t port, int family = AF_INET);
+void bind_socket(const unique_socket& sock, uint16_t port, int family = AF_INET,
+                const std::string& local_ip = "");
 
 /**
  * @brief Helper around `setsockopt` that throws `socket_exception` on error.
@@ -219,6 +245,15 @@ void post_recv(const unique_socket& sock, io_context* ctx);
  */
 void post_send(const unique_socket& sock, io_context* ctx, const char* data, size_t len,
                const sockaddr* dest_addr, int dest_addr_len);
+
+/**
+ * @brief Post an asynchronous send (WSASendTo) using data already in `ctx->buffer`.
+ *
+ * Unlike `post_send`, this does not copy data — the buffer is assumed to already
+ * contain the payload to send.
+ */
+void post_send_inplace(const unique_socket& sock, io_context* ctx, size_t len,
+                       const sockaddr* dest_addr, int dest_addr_len);
 
 /**
  * @brief Synchronously send a UDP datagram using `sendto`.

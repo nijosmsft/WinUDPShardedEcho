@@ -19,6 +19,7 @@
 // - Sends UDP packets with sequence numbers
 // - Tracks received packets to detect dropped packets
 
+#include <array>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
@@ -256,15 +257,20 @@ void worker_thread_func(client_worker_context* ctx, size_t payload_size) try {
         std::osyncstream(std::cout) << std::format("[CPU {}] Worker started\n", ctx->processor_id);
 
     // Wait for global start signal before sending so measurements align
-    while (!g_start_sending.load() && !g_shutdown.load()) {
+    while (!g_start_sending.load(std::memory_order_relaxed) &&
+           !g_shutdown.load(std::memory_order_relaxed)) {
         std::this_thread::yield();
     }
 
-    while (!g_shutdown.load()) {
+    // Pre-allocate completion entries outside the hot loop.
+    constexpr ULONG max_entries = static_cast<ULONG>(OUTSTANDING_OPS * 2);
+    std::array<OVERLAPPED_ENTRY, OUTSTANDING_OPS * 2> entries;
+
+    while (!g_shutdown.load(std::memory_order_relaxed)) {
         uint64_t sent_so_far = ctx->packets_sent.load();
         // Stop initiating new sends when ordered to stop; this allows in-flight
         // replies to be processed and not counted as dropped.
-        if (g_stop_sending.load()) break;
+        if (g_stop_sending.load(std::memory_order_relaxed)) break;
 
         while (!available_send_contexts.empty() && ctx->pacer->can_send()) {
             auto* send_ctx = available_send_contexts.back();
@@ -290,23 +296,23 @@ void worker_thread_func(client_worker_context* ctx, size_t payload_size) try {
 
             // Round-robin pick a socket from this worker's sockets
 
-            post_send(ctx->sockets[ctx->next_socket_index.fetch_add(1) % ctx->sockets.size()],
-                      send_ctx, send_ctx->buffer.data(), total_size,
-                      reinterpret_cast<sockaddr*>(&ctx->server_addr), ctx->server_addr_len);
+            uint64_t seq_number = header->sequence_number;
+            post_send_inplace(
+                ctx->sockets[ctx->next_socket_index.fetch_add(1) % ctx->sockets.size()],
+                send_ctx, total_size,
+                reinterpret_cast<sockaddr*>(&ctx->server_addr), ctx->server_addr_len);
 
-            ctx->packets_sent.fetch_add(1);
-            ctx->bytes_sent.fetch_add(total_size);
+            ctx->packets_sent.fetch_add(1, std::memory_order_relaxed);
+            ctx->bytes_sent.fetch_add(total_size, std::memory_order_relaxed);
             sent_so_far++;
 
             // Tell pacer the actual sequence number so congestion controllers
             // that index by sequence (e.g., bandwidth estimators) can match
             // sends to ACKs.
-            if (ctx->pacer) ctx->pacer->record_send(header->sequence_number);
+            if (ctx->pacer) ctx->pacer->record_send(seq_number);
         }
 
-        // Check for completions (use GetQueuedCompletionStatusEx to batch completions)
-        const ULONG max_entries = static_cast<ULONG>(OUTSTANDING_OPS * 2);
-        std::vector<OVERLAPPED_ENTRY> entries(max_entries);
+        // Check for completions
         ULONG num_removed = 0;
 
         uint64_t wait_ns = ctx->pacer->get_next_send_time_ns();
@@ -398,6 +404,10 @@ void worker_thread_func(client_worker_context* ctx, size_t payload_size) try {
             continue;
         }
 
+        // Local counters — flushed once per GQCS batch.
+        uint64_t local_recv = 0, local_bytes_recv = 0, local_rtt = 0;
+        uint64_t local_min_rtt = UINT64_MAX, local_max_rtt = 0;
+
         for (ULONG ei = 0; ei < num_removed; ++ei) {
             const OVERLAPPED_ENTRY& entry = entries[ei];
             DWORD bytes_transferred = entry.dwNumberOfBytesTransferred;
@@ -409,17 +419,17 @@ void worker_thread_func(client_worker_context* ctx, size_t payload_size) try {
 
             if (io_ctx->operation == io_operation_type::recv) {
                 // Received echo response
-                ctx->packets_received.fetch_add(1);
-                ctx->bytes_received.fetch_add(bytes_transferred);
+                local_recv++;
+                local_bytes_recv += bytes_transferred;
 
                 if (bytes_transferred >= HEADER_SIZE) {
                     packet_header* header = reinterpret_cast<packet_header*>(io_ctx->buffer.data());
                     uint64_t recv_time = get_timestamp_ns();
                     uint64_t rtt = recv_time - header->timestamp_ns;
 
-                    ctx->total_rtt_ns.fetch_add(rtt);
-                    update_min(ctx->min_rtt_ns, rtt);
-                    update_max(ctx->max_rtt_ns, rtt);
+                    local_rtt += rtt;
+                    if (rtt < local_min_rtt) local_min_rtt = rtt;
+                    if (rtt > local_max_rtt) local_max_rtt = rtt;
                     // Rotate approximately once a second based on rate.
                     post_rtt(ctx->curren_rtt_tdigest, ctx->per_worker_rate, rtt);
                     ctx->outstanding_sequences.erase(header->sequence_number);
@@ -428,23 +438,25 @@ void worker_thread_func(client_worker_context* ctx, size_t payload_size) try {
                     if (ctx->pacer) ctx->pacer->on_ack(recv_time, header->sequence_number, rtt);
                 }
 
-                // Re-post receive on the socket that completed
-                SOCKET s = static_cast<SOCKET>(completion_key);
-                // Find the unique_socket corresponding to this SOCKET
-                auto it = std::find_if(ctx->sockets.begin(), ctx->sockets.end(),
-                                       [s](const unique_socket& us) { return us.get() == s; });
-                if (it != ctx->sockets.end()) {
-                    post_recv(*it, io_ctx);
-                } else if (!ctx->sockets.empty()) {
-                    throw std::runtime_error(
-                        std::format("Worker {}: Received completion for unknown socket {}",
-                                    ctx->processor_id, s));
+                // Re-post receive on the socket that completed (completion key = socket index).
+                size_t sock_idx = static_cast<size_t>(completion_key);
+                if (sock_idx < ctx->sockets.size()) {
+                    post_recv(ctx->sockets[sock_idx], io_ctx);
                 }
             } else {
                 // Send completed
                 available_send_contexts.push_back(io_ctx);
             }
         }
+
+        // Flush batched counters.
+        if (local_recv > 0) {
+            ctx->packets_received.fetch_add(local_recv, std::memory_order_relaxed);
+            ctx->bytes_received.fetch_add(local_bytes_recv, std::memory_order_relaxed);
+        }
+        if (local_rtt > 0) ctx->total_rtt_ns.fetch_add(local_rtt, std::memory_order_relaxed);
+        if (local_min_rtt != UINT64_MAX) update_min(ctx->min_rtt_ns, local_min_rtt);
+        if (local_max_rtt > 0) update_max(ctx->max_rtt_ns, local_max_rtt);
     }
 
     // Count remaining outstanding as dropped (add to any already tracked as dropped)
@@ -504,6 +516,12 @@ int main(int argc, char* argv[]) try {
     parser.add_option("recvbuf", 'b', "4194304", true,
                       "Socket receive buffer size in bytes (default: 4194304)");
     parser.add_option("sockets", 'k', "16", true, "Number of sockets per worker (default: 16)");
+    parser.add_option("ignore-cpus", 'I', "", true,
+                      "Comma-separated list of CPU IDs to skip (e.g. 0,41)");
+    parser.add_option("cpu-base", 'B', "0", true,
+                      "Starting CPU ID; only CPUs >= this value are used (default: 0)");
+    parser.add_option("client-ip", 'L', "", true,
+                      "Local IP address to bind client sockets to (default: any)");
     parser.add_option("stats-file", 'o', "", true, "Output statistics to specified file");
     parser.add_option("help", 'h', "0", false, "Show this help message");
 
@@ -523,6 +541,9 @@ int main(int argc, char* argv[]) try {
     const std::string recvbuf_str = parser.get("recvbuf");
     const std::string sockets_str = parser.get("sockets");
     const std::string cc_choice = parser.get("cc");
+    const std::string ignore_cpus_str = parser.get("ignore-cpus");
+    const std::string cpu_base_str = parser.get("cpu-base");
+    const std::string client_ip_str = parser.get("client-ip");
     const std::string stats_file = parser.get("stats-file");
     const std::string verbose_str = parser.get("verbose");
     size_t payload_size = 0;
@@ -551,13 +572,25 @@ int main(int argc, char* argv[]) try {
     }
 
     uint32_t num_processors = get_processor_count();
-    uint32_t num_workers = num_processors;
     duration_sec = static_cast<int>(std::strtol(duration_str.c_str(), nullptr, 10));
+
+    // Parse ignored CPUs, cpu-base and build the usable CPU list
+    std::set<uint32_t> ignore_cpus = parse_cpu_set(ignore_cpus_str);
+    uint32_t cpu_base = 0;
+    if (!cpu_base_str.empty()) {
+        long v = std::strtol(cpu_base_str.c_str(), nullptr, 10);
+        if (v > 0) cpu_base = static_cast<uint32_t>(v);
+    }
+    uint32_t requested_workers = 0;
     if (!cores_str.empty()) {
         int requested = static_cast<int>(std::strtol(cores_str.c_str(), nullptr, 10));
-        if (requested > 0 && static_cast<uint32_t>(requested) <= num_processors) {
-            num_workers = static_cast<uint32_t>(requested);
-        }
+        if (requested > 0) requested_workers = static_cast<uint32_t>(requested);
+    }
+    std::vector<uint32_t> cpu_list =
+        build_cpu_list(num_processors, requested_workers, ignore_cpus, cpu_base);
+    uint32_t num_workers = static_cast<uint32_t>(cpu_list.size());
+    if (num_workers == 0) {
+        throw std::invalid_argument("No CPUs available after applying --cpu-base/--ignore-cpus filter");
     }
 
     g_rate_limit = static_cast<uint64_t>(std::strtoull(rate_str.c_str(), nullptr, 10));
@@ -573,10 +606,24 @@ int main(int argc, char* argv[]) try {
     uint64_t per_worker_display = g_rate_limit == 0 ? 0 : (g_rate_limit / num_workers);
 
     std::cout << std::format("Scalable UDP Echo Client\n");
+    if (!client_ip_str.empty()) {
+        std::cout << std::format("Client IP: {}\n", client_ip_str);
+    }
     std::cout << std::format("Server: {}:{}\n", server_ip, port);
     std::cout << std::format("Payload size: {} bytes\n", payload_size);
     std::cout << std::format("Available processors: {}\n", num_processors);
-    std::cout << std::format("Using {} worker(s)\n", num_workers);
+    if (cpu_base > 0) {
+        std::cout << std::format("CPU base: {} (only CPUs >= {})\n", cpu_base, cpu_base);
+    }
+    if (!ignore_cpus.empty()) {
+        std::cout << std::format("Ignored CPUs: {}", ignore_cpus_str);
+        std::cout << std::format(" ({} CPUs excluded)\n", ignore_cpus.size());
+    }
+    std::cout << std::format("Using {} worker(s) on CPUs:", num_workers);
+    for (size_t ci = 0; ci < cpu_list.size(); ++ci) {
+        std::cout << (ci == 0 ? " " : ", ") << cpu_list[ci];
+    }
+    std::cout << '\n';
     std::cout << std::format("Duration: {} seconds\n", duration_sec);
     std::cout << std::format("Rate limit: {} packets/sec total ({} per worker)\n", g_rate_limit,
                              per_worker_display);
@@ -658,9 +705,10 @@ int main(int argc, char* argv[]) try {
     // Create worker contexts
     std::vector<std::unique_ptr<client_worker_context>> workers;
 
-    for (uint32_t i = 0; i < num_workers; ++i) {
+    for (uint32_t wi = 0; wi < num_workers; ++wi) {
+        uint32_t cpu_id = cpu_list[wi];
         auto ctx = std::make_unique<client_worker_context>();
-        ctx->processor_id = i;
+        ctx->processor_id = cpu_id;
 
         // Copy resolved server address into worker context
         std::memcpy(&ctx->server_addr, &server_addr_storage, static_cast<size_t>(server_addr_len));
@@ -671,7 +719,7 @@ int main(int argc, char* argv[]) try {
             auto sock = create_udp_socket(server_family);
 
             // Set socket CPU affinity
-            set_socket_cpu_affinity(sock, static_cast<uint16_t>(i));
+            set_socket_cpu_affinity(sock, static_cast<uint16_t>(cpu_id));
 
             ctx->sockets.emplace_back(std::move(sock));
         }
@@ -684,7 +732,7 @@ int main(int argc, char* argv[]) try {
             set_socket_option(sock, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndbuf),
                               sizeof(sndbuf));
 
-            bind_socket(sock, 0, server_family);
+            bind_socket(sock, 0, server_family, client_ip_str);
         }
 
         if (g_verbose.load()) {
@@ -695,14 +743,14 @@ int main(int argc, char* argv[]) try {
                     char ip_str[INET_ADDRSTRLEN] = {};
                     InetNtopA(AF_INET, &in_addr->sin_addr, ip_str,
                               static_cast<ULONG>(sizeof(ip_str)));
-                    std::cout << std::format("Socket on CPU {} bound to {}:{}\n", i, ip_str,
+                    std::cout << std::format("Socket on CPU {} bound to {}:{}\n", cpu_id, ip_str,
                                              ntohs(in_addr->sin_port));
                 } else if (addr.ss_family == AF_INET6) {
                     sockaddr_in6* in6_addr = reinterpret_cast<sockaddr_in6*>(&addr);
                     char ip_str[INET6_ADDRSTRLEN] = {};
                     InetNtopA(AF_INET6, &in6_addr->sin6_addr, ip_str,
                               static_cast<ULONG>(sizeof(ip_str)));
-                    std::cout << std::format("Socket on CPU {} bound to [{}]:{}\n", i, ip_str,
+                    std::cout << std::format("Socket on CPU {} bound to [{}]:{}\n", cpu_id, ip_str,
                                              ntohs(in6_addr->sin6_port));
                 }
             }
@@ -711,11 +759,13 @@ int main(int argc, char* argv[]) try {
         // Create IOCP for the worker and associate each socket with it
         ctx->iocp = create_iocp();
 
-        for (auto& s : ctx->sockets) {
-            associate_socket_with_iocp(s, ctx->iocp, static_cast<ULONG_PTR>(s.get()));
+        for (size_t sidx = 0; sidx < ctx->sockets.size(); ++sidx) {
+            associate_socket_with_iocp(ctx->sockets[sidx], ctx->iocp,
+                                       static_cast<ULONG_PTR>(sidx));
         }
 
-        if (g_verbose.load()) std::cout << std::format("Created socket and IOCP for CPU {}\n", i);
+        std::cout << std::format("Worker {} -> CPU {} ({} sockets)\n", wi, cpu_id,
+                                  ctx->sockets.size());
         workers.push_back(std::move(ctx));
     }
 
