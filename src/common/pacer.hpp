@@ -15,8 +15,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <type_traits>
 
 #include "congestion_controller.hpp"
+#include "null_cc.hpp"
 
 /**
  * @brief Abstract base for client send pacer. Provides a stable polymorphic
@@ -49,7 +51,9 @@ class client_send_pacer : public client_send_pacer_base {
      */
     explicit client_send_pacer(double pps)
         : rate_pps_(pps),
-          unlimited_(pps == 0.0),
+          // Only truly unlimited when rate=0 AND using the null CC.
+          // When a real CC is active, let it drive the rate from zero.
+          unlimited_(pps == 0.0 && std::is_same_v<CongestionController, null_congestion_controller>),
           // Allow a small burst window (fraction of a second) to tolerate
           // scheduling jitter. Default burst window = 0.005s (5 ms).
           capacity_((std::max)(1.0, pps * 0.005)),

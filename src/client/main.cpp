@@ -64,6 +64,11 @@ void signal_handler(int) {
  * packets, outstanding sequence numbers, and RTT aggregates.
  */
 struct client_worker_context {
+    // io_contexts is declared first so it is destroyed LAST (reverse declaration
+    // order).  Pending overlapped I/O references these structures, so they must
+    // outlive the sockets and IOCP that use them.
+    std::vector<std::unique_ptr<io_context>> io_contexts;
+
     /// Logical processor this worker is affinitized to.
     uint32_t processor_id;
     /// UDP sockets owned by this worker.
@@ -226,20 +231,23 @@ void worker_thread_func(client_worker_context* ctx, size_t payload_size) try {
     // Set thread affinity to match socket affinity
     set_thread_affinity(ctx->processor_id);
 
-    // Allocate IO contexts
-    std::vector<std::unique_ptr<io_context>> contexts;
+    // Allocate IO contexts in the worker context so they outlive the worker
+    // function.  Pending overlapped I/O references these structures; freeing
+    // them before sockets are closed causes a use-after-free crash.
+    ctx->io_contexts.clear();
+    ctx->io_contexts.reserve(OUTSTANDING_OPS * 2);
     for (size_t i = 0; i < OUTSTANDING_OPS * 2; ++i) {
-        contexts.push_back(std::make_unique<io_context>());
+        ctx->io_contexts.push_back(std::make_unique<io_context>());
     }
 
     // Split into send and receive pools
     std::vector<io_context*> available_recv_contexts;
     std::vector<io_context*> available_send_contexts;
     for (size_t i = 0; i < OUTSTANDING_OPS; ++i) {
-        available_recv_contexts.push_back(contexts[i].get());
+        available_recv_contexts.push_back(ctx->io_contexts[i].get());
     }
-    for (size_t i = OUTSTANDING_OPS; i < contexts.size(); ++i) {
-        available_send_contexts.push_back(contexts[i].get());
+    for (size_t i = OUTSTANDING_OPS; i < ctx->io_contexts.size(); ++i) {
+        available_send_contexts.push_back(ctx->io_contexts[i].get());
     }
 
     // Post initial receive operations across this worker's sockets (round-robin)
@@ -268,11 +276,18 @@ void worker_thread_func(client_worker_context* ctx, size_t payload_size) try {
 
     while (!g_shutdown.load(std::memory_order_relaxed)) {
         uint64_t sent_so_far = ctx->packets_sent.load();
-        // Stop initiating new sends when ordered to stop; this allows in-flight
-        // replies to be processed and not counted as dropped.
-        if (g_stop_sending.load(std::memory_order_relaxed)) break;
+        // When stop_sending is set, skip the send batch but keep processing
+        // IOCP completions so in-flight replies are counted (not dropped).
+        bool stop_sending = g_stop_sending.load(std::memory_order_relaxed);
 
-        while (!available_send_contexts.empty() && ctx->pacer->can_send()) {
+        // Limit inner send batch so the outer loop can process IOCP completions
+        // and call pacer->poll() periodically. Without this, synchronous send
+        // completions (loopback) can recycle contexts so fast the loop never exits.
+        constexpr int MAX_SEND_BATCH = 256;
+        for (int batch = 0;
+             !stop_sending && batch < MAX_SEND_BATCH && !available_send_contexts.empty() &&
+             ctx->pacer->can_send();
+             ++batch) {
             auto* send_ctx = available_send_contexts.back();
             available_send_contexts.pop_back();
 
@@ -297,7 +312,7 @@ void worker_thread_func(client_worker_context* ctx, size_t payload_size) try {
             // Round-robin pick a socket from this worker's sockets
 
             uint64_t seq_number = header->sequence_number;
-            post_send_inplace(
+            bool send_sync_done = post_send_inplace(
                 ctx->sockets[ctx->next_socket_index.fetch_add(1) % ctx->sockets.size()],
                 send_ctx, total_size,
                 reinterpret_cast<sockaddr*>(&ctx->server_addr), ctx->server_addr_len);
@@ -310,6 +325,12 @@ void worker_thread_func(client_worker_context* ctx, size_t payload_size) try {
             // that index by sequence (e.g., bandwidth estimators) can match
             // sends to ACKs.
             if (ctx->pacer) ctx->pacer->record_send(seq_number);
+
+            if (send_sync_done) {
+                // Send completed inline — no IOCP completion coming.
+                // Return the context to the available pool immediately.
+                available_send_contexts.push_back(send_ctx);
+            }
         }
 
         // Check for completions
@@ -385,6 +406,7 @@ void worker_thread_func(client_worker_context* ctx, size_t payload_size) try {
         if (!ex_result) {
             DWORD error = GetLastError();
             if (error == WAIT_TIMEOUT) {
+                ctx->pacer->poll();
                 continue;
             }
             if (error == ERROR_INVALID_HANDLE || error == ERROR_ABANDONED_WAIT_0) {
@@ -408,6 +430,31 @@ void worker_thread_func(client_worker_context* ctx, size_t payload_size) try {
         uint64_t local_recv = 0, local_bytes_recv = 0, local_rtt = 0;
         uint64_t local_min_rtt = UINT64_MAX, local_max_rtt = 0;
 
+        // Process a single received echo: compute RTT, update stats, and
+        // feed the pacer.  Extracted so it can be called both from IOCP
+        // completions and from inline synchronous completions.
+        auto process_recv_echo = [&](io_context* io_ctx, DWORD bytes_transferred) {
+            local_recv++;
+            local_bytes_recv += bytes_transferred;
+
+            if (bytes_transferred >= HEADER_SIZE) {
+                packet_header* header = reinterpret_cast<packet_header*>(io_ctx->buffer.data());
+                uint64_t recv_time = get_timestamp_ns();
+                // Use signed subtraction to guard against timestamp inversion
+                // (e.g. packet corruption or residual clock edge cases).
+                int64_t rtt_signed =
+                    static_cast<int64_t>(recv_time) - static_cast<int64_t>(header->timestamp_ns);
+                uint64_t rtt = (rtt_signed > 0) ? static_cast<uint64_t>(rtt_signed) : 0;
+
+                local_rtt += rtt;
+                if (rtt < local_min_rtt) local_min_rtt = rtt;
+                if (rtt > local_max_rtt) local_max_rtt = rtt;
+                post_rtt(ctx->curren_rtt_tdigest, ctx->per_worker_rate, rtt);
+                ctx->outstanding_sequences.erase(header->sequence_number);
+                if (ctx->pacer) ctx->pacer->on_ack(recv_time, header->sequence_number, rtt);
+            }
+        };
+
         for (ULONG ei = 0; ei < num_removed; ++ei) {
             const OVERLAPPED_ENTRY& entry = entries[ei];
             DWORD bytes_transferred = entry.dwNumberOfBytesTransferred;
@@ -418,30 +465,16 @@ void worker_thread_func(client_worker_context* ctx, size_t payload_size) try {
             auto* io_ctx = static_cast<io_context*>(overlapped);
 
             if (io_ctx->operation == io_operation_type::recv) {
-                // Received echo response
-                local_recv++;
-                local_bytes_recv += bytes_transferred;
-
-                if (bytes_transferred >= HEADER_SIZE) {
-                    packet_header* header = reinterpret_cast<packet_header*>(io_ctx->buffer.data());
-                    uint64_t recv_time = get_timestamp_ns();
-                    uint64_t rtt = recv_time - header->timestamp_ns;
-
-                    local_rtt += rtt;
-                    if (rtt < local_min_rtt) local_min_rtt = rtt;
-                    if (rtt > local_max_rtt) local_max_rtt = rtt;
-                    // Rotate approximately once a second based on rate.
-                    post_rtt(ctx->curren_rtt_tdigest, ctx->per_worker_rate, rtt);
-                    ctx->outstanding_sequences.erase(header->sequence_number);
-                    // Feed acknowledgement into pacer congestion controller so it can
-                    // update bandwidth/RTT estimates. Provide sequence number from header.
-                    if (ctx->pacer) ctx->pacer->on_ack(recv_time, header->sequence_number, rtt);
-                }
+                process_recv_echo(io_ctx, bytes_transferred);
 
                 // Re-post receive on the socket that completed (completion key = socket index).
                 size_t sock_idx = static_cast<size_t>(completion_key);
                 if (sock_idx < ctx->sockets.size()) {
-                    post_recv(ctx->sockets[sock_idx], io_ctx);
+                    DWORD sync_bytes = 0;
+                    while (post_recv(ctx->sockets[sock_idx], io_ctx, &sync_bytes)) {
+                        process_recv_echo(io_ctx, sync_bytes);
+                        sync_bytes = 0;
+                    }
                 }
             } else {
                 // Send completed
@@ -459,9 +492,6 @@ void worker_thread_func(client_worker_context* ctx, size_t payload_size) try {
         if (local_max_rtt > 0) update_max(ctx->max_rtt_ns, local_max_rtt);
     }
 
-    // Count remaining outstanding as dropped (add to any already tracked as dropped)
-    ctx->packets_dropped.fetch_add(ctx->outstanding_sequences.size());
-
     // Post to global for merging
     {
         std::lock_guard<std::mutex> lock(g_worker_contexts_mutex);
@@ -475,12 +505,14 @@ void worker_thread_func(client_worker_context* ctx, size_t payload_size) try {
     }
     ctx->current_pacing_tdigest = nullptr;
 
-    if (g_verbose.load())
+    if (g_verbose.load()) {
+        uint64_t ws = ctx->packets_sent.load();
+        uint64_t wr = ctx->packets_received.load();
         std::osyncstream(std::cout) << std::format(
             "[CPU {}] Worker shutting down. Stats: sent={}, recv={}, "
             "dropped={}\n",
-            ctx->processor_id, ctx->packets_sent.load(), ctx->packets_received.load(),
-            ctx->packets_dropped.load());
+            ctx->processor_id, ws, wr, ws > wr ? ws - wr : 0);
+    }
 } catch (const std::exception& ex) {
     std::osyncstream(std::cerr) << std::format("[CPU {}] Worker thread exception: {}\n",
                                                ctx->processor_id, ex.what());
@@ -523,6 +555,7 @@ int main(int argc, char* argv[]) try {
     parser.add_option("client-ip", 'L', "", true,
                       "Local IP address to bind client sockets to (default: any)");
     parser.add_option("stats-file", 'o', "", true, "Output statistics to specified file");
+    parser.add_option("warmup", 'W', "0", true, "Warmup seconds before measurement (default: 0)");
     parser.add_option("help", 'h', "0", false, "Show this help message");
 
     parser.parse(argc, argv);
@@ -545,6 +578,8 @@ int main(int argc, char* argv[]) try {
     const std::string cpu_base_str = parser.get("cpu-base");
     const std::string client_ip_str = parser.get("client-ip");
     const std::string stats_file = parser.get("stats-file");
+    const std::string warmup_str = parser.get("warmup");
+    int warmup_sec = static_cast<int>(std::strtol(warmup_str.c_str(), nullptr, 10));
     const std::string verbose_str = parser.get("verbose");
     size_t payload_size = 0;
     int duration_sec = 0;
@@ -625,6 +660,8 @@ int main(int argc, char* argv[]) try {
     }
     std::cout << '\n';
     std::cout << std::format("Duration: {} seconds\n", duration_sec);
+    if (warmup_sec > 0)
+        std::cout << std::format("Warmup: {} seconds\n", warmup_sec);
     std::cout << std::format("Rate limit: {} packets/sec total ({} per worker)\n", g_rate_limit,
                              per_worker_display);
     std::cout << std::format("Congestion controller: {}\n", cc_choice.empty() ? "null" : cc_choice);
@@ -652,7 +689,7 @@ int main(int argc, char* argv[]) try {
     int server_addr_len = 0;
 
     addrinfo hints = {};
-    hints.ai_family = AF_UNSPEC;
+    hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_DGRAM;
 
     addrinfo* res = nullptr;
@@ -665,25 +702,7 @@ int main(int argc, char* argv[]) try {
     }
     unique_addrinfo res_guard(res, freeaddrinfo);
 
-    // Prefer IPv6 result when available, otherwise prefer IPv4, otherwise take first result
-    addrinfo* chosen = nullptr;
-    // First pass: look for IPv6
-    for (addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
-        if (ai->ai_family == AF_INET6) {
-            chosen = ai;
-            break;
-        }
-        if (chosen == nullptr) chosen = ai;
-    }
-    // If no IPv6, try to find IPv4 explicitly (chosen may already be set to first result)
-    if (chosen == nullptr || chosen->ai_family != AF_INET6) {
-        for (addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
-            if (ai->ai_family == AF_INET) {
-                chosen = ai;
-                break;
-            }
-        }
-    }
+    addrinfo* chosen = res;
 
     if (chosen == nullptr) {
         throw std::runtime_error(
@@ -809,6 +828,56 @@ int main(int argc, char* argv[]) try {
     for (const auto& ctx : workers) {
         if (ctx->pacer) ctx->pacer->reset_to_now();
     }
+    // Warmup phase: let congestion controller converge before measurement
+    if (warmup_sec > 0 && !g_shutdown.load()) {
+        std::cout << std::format("\nWarming up for {} seconds...\n", warmup_sec);
+        auto warmup_start = std::chrono::steady_clock::now();
+        while (!g_shutdown.load()) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            auto warmup_elapsed = std::chrono::steady_clock::now() - warmup_start;
+            int warmup_elapsed_sec =
+                static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(warmup_elapsed).count());
+            if (warmup_elapsed_sec >= warmup_sec) break;
+
+            uint64_t wu_sent = 0, wu_recv = 0;
+            double wu_target_pps = 0.0;
+            for (const auto& w : workers) {
+                wu_sent += w->packets_sent.load();
+                wu_recv += w->packets_received.load();
+                if (w->pacer) wu_target_pps += w->pacer->get_target_rate_pps();
+            }
+            std::cout << std::format("Warmup [{}/{}]: sent={}, recv={}, target_rate={:.0f} pps\n",
+                                     warmup_elapsed_sec, warmup_sec, wu_sent, wu_recv, wu_target_pps);
+        }
+
+        // Reset all per-worker counters so measurement excludes warmup
+        for (auto& w : workers) {
+            w->packets_sent.store(0);
+            w->packets_received.store(0);
+            w->packets_dropped.store(0);
+            w->bytes_sent.store(0);
+            w->bytes_received.store(0);
+            w->total_rtt_ns.store(0);
+            w->min_rtt_ns.store(UINT64_MAX);
+            w->max_rtt_ns.store(0);
+        }
+
+        // Reset TDigests
+        {
+            std::lock_guard<std::mutex> lock(g_worker_contexts_mutex);
+            g_worker_rtt_tdigests.clear();
+            g_worker_pacing_tdigests.clear();
+        }
+        g_overall_rtt_tdigest.reset();
+        g_overall_pacing_tdigest.reset();
+        for (auto& w : workers) {
+            if (w->curren_rtt_tdigest) w->curren_rtt_tdigest->reset();
+            if (w->current_pacing_tdigest) w->current_pacing_tdigest->reset();
+        }
+
+        std::cout << "Warmup complete, starting measurement.\n";
+    }
+
     // Now mark the measurement start time
 
     if (g_verbose.load())
@@ -829,12 +898,14 @@ int main(int argc, char* argv[]) try {
 
         // Print interim stats
         uint64_t total_sent = 0, total_recv = 0;
-        for (const auto& ctx : workers) {
-            total_sent += ctx->packets_sent.load();
-            total_recv += ctx->packets_received.load();
+        double total_target_pps = 0.0;
+        for (const auto& w : workers) {
+            total_sent += w->packets_sent.load();
+            total_recv += w->packets_received.load();
+            if (w->pacer) total_target_pps += w->pacer->get_target_rate_pps();
         }
-        std::cout << std::format("Progress: sent={}, recv={}, in-flight={}\n", total_sent,
-                                 total_recv, total_sent - total_recv);
+        std::cout << std::format("Progress: sent={}, recv={}, in-flight={}, target_rate={:.0f} pps\n",
+                                 total_sent, total_recv, total_sent - total_recv, total_target_pps);
     }
 
     // Signal workers to stop sending new packets, allow in-flight replies to arrive
@@ -870,7 +941,7 @@ int main(int argc, char* argv[]) try {
     merge_tdigest();
 
     // Calculate and print final stats
-    uint64_t total_sent = 0, total_recv = 0, total_dropped = 0;
+    uint64_t total_sent = 0, total_recv = 0;
     uint64_t total_bytes_sent = 0, total_bytes_recv = 0;
     uint64_t total_rtt = 0;
     uint64_t min_rtt = UINT64_MAX, max_rtt = 0;
@@ -878,7 +949,6 @@ int main(int argc, char* argv[]) try {
     for (const auto& ctx : workers) {
         total_sent += ctx->packets_sent.load();
         total_recv += ctx->packets_received.load();
-        total_dropped += ctx->packets_dropped.load();
         total_bytes_sent += ctx->bytes_sent.load();
         total_bytes_recv += ctx->bytes_received.load();
         total_rtt += ctx->total_rtt_ns.load();
@@ -888,6 +958,8 @@ int main(int argc, char* argv[]) try {
         if (worker_min < min_rtt) min_rtt = worker_min;
         if (worker_max > max_rtt) max_rtt = worker_max;
     }
+    // Derive dropped from sent - received (excludes in-flight-at-shutdown)
+    uint64_t total_dropped = total_sent > total_recv ? total_sent - total_recv : 0;
 
     // Convert RTT aggregates from nanoseconds into milliseconds for display
     double avg_rtt_ms =
@@ -946,6 +1018,7 @@ int main(int argc, char* argv[]) try {
             double drop_pct = total_sent > 0 ? (100.0 * total_dropped / total_sent) : 0.0;
             ofs << "{\n";
             ofs << std::format("  \"duration_s\": {:.2f},\n", duration_s);
+            ofs << std::format("  \"warmup_s\": {},\n", warmup_sec);
             ofs << std::format("  \"packets_sent\": {},\n", total_sent);
             ofs << std::format("  \"packets_received\": {},\n", total_recv);
             ofs << std::format("  \"packets_dropped\": {},\n", total_dropped);

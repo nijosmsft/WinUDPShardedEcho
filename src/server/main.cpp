@@ -86,6 +86,7 @@ void worker_thread_func(server_worker_context* ctx) try {
 
     // Post initial receive operations
     for (auto& recv_ctx : recv_contexts) {
+        // Sync completions during startup are not expected but handled for correctness.
         post_recv(ctx->socket, recv_ctx.get());
     }
 
@@ -121,6 +122,85 @@ void worker_thread_func(server_worker_context* ctx) try {
         uint64_t local_bytes_recv = 0, local_bytes_sent = 0;
         const bool sync_reply = g_sync_reply.load(std::memory_order_relaxed);
 
+        // Process a single received datagram: echo it back and re-post recv.
+        // Returns the io_context* if it needs to go through IOCP (async send
+        // pending), or nullptr if the context was fully recycled inline.
+        auto process_recv = [&](io_context* io_ctx, DWORD bytes_transferred) {
+            local_recv++;
+            local_bytes_recv += bytes_transferred;
+
+            if (bytes_transferred > 0) {
+                if (sync_reply) {
+                    try {
+                        int sent =
+                            send_sync(ctx->socket, io_ctx->buffer.data(), bytes_transferred,
+                                      reinterpret_cast<sockaddr*>(&io_ctx->remote_addr),
+                                      io_ctx->remote_addr_len);
+                        local_sent++;
+                        local_bytes_sent += sent;
+                    } catch (const std::exception& ex) {
+                        std::osyncstream(std::cerr) << std::format(
+                            "[CPU {}] sync send failed: {}\n", ctx->processor_id, ex.what());
+                    }
+                    // Re-post recv; if it completes synchronously, process inline.
+                    DWORD sync_bytes = 0;
+                    while (post_recv(ctx->socket, io_ctx, &sync_bytes)) {
+                        local_recv++;
+                        local_bytes_recv += sync_bytes;
+                        if (sync_bytes == 0) break;
+                        try {
+                            int sent =
+                                send_sync(ctx->socket, io_ctx->buffer.data(), sync_bytes,
+                                          reinterpret_cast<sockaddr*>(&io_ctx->remote_addr),
+                                          io_ctx->remote_addr_len);
+                            local_sent++;
+                            local_bytes_sent += sent;
+                        } catch (const std::exception& ex) {
+                            std::osyncstream(std::cerr) << std::format(
+                                "[CPU {}] sync send failed: {}\n", ctx->processor_id, ex.what());
+                        }
+                        sync_bytes = 0;
+                    }
+                } else {
+                    // Zero-copy echo: send directly from the receive buffer.
+                    try {
+                        bool send_sync_done = post_send_inplace(
+                            ctx->socket, io_ctx, bytes_transferred,
+                            reinterpret_cast<sockaddr*>(&io_ctx->remote_addr),
+                            io_ctx->remote_addr_len);
+                        local_sent++;
+                        local_bytes_sent += bytes_transferred;
+                        if (send_sync_done) {
+                            // Send completed inline — recycle to recv immediately.
+                            DWORD sync_bytes = 0;
+                            while (post_recv(ctx->socket, io_ctx, &sync_bytes)) {
+                                local_recv++;
+                                local_bytes_recv += sync_bytes;
+                                if (sync_bytes == 0) break;
+                                bool inner_send_sync = post_send_inplace(
+                                    ctx->socket, io_ctx, sync_bytes,
+                                    reinterpret_cast<sockaddr*>(&io_ctx->remote_addr),
+                                    io_ctx->remote_addr_len);
+                                local_sent++;
+                                local_bytes_sent += sync_bytes;
+                                if (!inner_send_sync) {
+                                    // Send went async — context returns via IOCP.
+                                    return;
+                                }
+                                sync_bytes = 0;
+                            }
+                        }
+                        // else: send went async — context returns via IOCP send completion.
+                    } catch (...) {
+                        // Send failed — re-post the context as recv so it is not lost.
+                        post_recv(ctx->socket, io_ctx);
+                    }
+                }
+            } else {
+                post_recv(ctx->socket, io_ctx);
+            }
+        };
+
         for (ULONG ei = 0; ei < num_removed; ++ei) {
             const OVERLAPPED_ENTRY& entry = entries[ei];
             DWORD bytes_transferred = entry.dwNumberOfBytesTransferred;
@@ -130,44 +210,14 @@ void worker_thread_func(server_worker_context* ctx) try {
             auto* io_ctx = static_cast<io_context*>(overlapped);
 
             if (io_ctx->operation == io_operation_type::recv) {
-                local_recv++;
-                local_bytes_recv += bytes_transferred;
-
-                if (bytes_transferred > 0) {
-                    if (sync_reply) {
-                        try {
-                            int sent =
-                                send_sync(ctx->socket, io_ctx->buffer.data(), bytes_transferred,
-                                          reinterpret_cast<sockaddr*>(&io_ctx->remote_addr),
-                                          io_ctx->remote_addr_len);
-                            local_sent++;
-                            local_bytes_sent += sent;
-                        } catch (const std::exception& ex) {
-                            std::osyncstream(std::cerr) << std::format(
-                                "[CPU {}] sync send failed: {}\n", ctx->processor_id, ex.what());
-                        }
-                        post_recv(ctx->socket, io_ctx);
-                    } else {
-                        // Zero-copy echo: send directly from the receive buffer.
-                        try {
-                            post_send_inplace(
-                                ctx->socket, io_ctx, bytes_transferred,
-                                reinterpret_cast<sockaddr*>(&io_ctx->remote_addr),
-                                io_ctx->remote_addr_len);
-                            local_sent++;
-                            local_bytes_sent += bytes_transferred;
-                        } catch (...) {
-                            // Send failed — re-post the context as recv so it is not lost.
-                            post_recv(ctx->socket, io_ctx);
-                        }
-                        // Context will return via IOCP as a send completion.
-                    }
-                } else {
-                    post_recv(ctx->socket, io_ctx);
-                }
+                process_recv(io_ctx, bytes_transferred);
             } else {
                 // Async echo send completed — recycle context back to recv duty.
-                post_recv(ctx->socket, io_ctx);
+                // If recv completes synchronously, process inline.
+                DWORD sync_bytes = 0;
+                if (post_recv(ctx->socket, io_ctx, &sync_bytes)) {
+                    process_recv(io_ctx, sync_bytes);
+                }
             }
         }
 

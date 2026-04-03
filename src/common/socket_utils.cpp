@@ -338,9 +338,14 @@ void set_socket_option(const unique_socket& sock, int level, int optname, const 
 /**
  * @brief Post an asynchronous receive (WSARecvFrom) for `sock` using `ctx`.
  *
- * On failure other than `WSA_IO_PENDING` the error is logged to `std::cerr`.
+ * When FILE_SKIP_COMPLETION_PORT_ON_SUCCESS is active on the socket, a
+ * synchronous success (return 0) means no IOCP completion will be posted.
+ * The caller must handle the data inline.
+ *
+ * @return `true` if the recv completed synchronously (data ready in buffer),
+ *         `false` if the operation is pending or encountered an error.
  */
-void post_recv(const unique_socket& sock, io_context* ctx) {
+bool post_recv(const unique_socket& sock, io_context* ctx, DWORD* out_bytes) {
     ctx->operation = io_operation_type::recv;
     ctx->wsa_buf.buf = ctx->buffer.data();
     ctx->wsa_buf.len = static_cast<ULONG>(ctx->buffer.size());
@@ -359,14 +364,21 @@ void post_recv(const unique_socket& sock, io_context* ctx) {
                              reinterpret_cast<sockaddr*>(&ctx->remote_addr), &ctx->remote_addr_len,
                              ctx, nullptr);
 
-    if (result == SOCKET_ERROR) {
-        int error = WSAGetLastError();
-        // Ignore WSAECONNRESET which can happen with UDP when no one is listening
-        if (error != WSA_IO_PENDING && error != WSAECONNRESET) {
-            std::cerr << std::format("WSARecvFrom failed: {} ({})\n", get_last_error_message(),
-                                     error);
-        }
+    if (result == 0) {
+        // Synchronous completion — no IOCP entry will be posted.
+        if (out_bytes) *out_bytes = bytes_received;
+        return true;
     }
+
+    int error = WSAGetLastError();
+    if (error == WSA_IO_PENDING) {
+        return false;
+    }
+    // Ignore WSAECONNRESET which can happen with UDP when no one is listening
+    if (error != WSAECONNRESET) {
+        std::cerr << std::format("WSARecvFrom failed: {} ({})\n", get_last_error_message(), error);
+    }
+    return false;
 }
 
 /**
@@ -378,10 +390,12 @@ void post_recv(const unique_socket& sock, io_context* ctx) {
  * @param len Length of data to send; truncated to the context buffer size if larger.
  * @param dest_addr Destination socket address.
  * @param dest_addr_len Length of the destination socket address.
+ * @param out_bytes If non-null and sync, receives bytes transferred.
+ * @return `true` if the send completed synchronously, `false` if pending.
  * @throws socket_exception on non-pending failures from WSASendTo.
  */
-void post_send(const unique_socket& sock, io_context* ctx, const char* data, size_t len,
-               const sockaddr* dest_addr, int dest_addr_len) {
+bool post_send(const unique_socket& sock, io_context* ctx, const char* data, size_t len,
+               const sockaddr* dest_addr, int dest_addr_len, DWORD* out_bytes) {
     ctx->operation = io_operation_type::send;
 
     // Copy data to buffer
@@ -400,13 +414,17 @@ void post_send(const unique_socket& sock, io_context* ctx, const char* data, siz
     int result = WSASendTo(sock.get(), &ctx->wsa_buf, 1, &bytes_sent, 0, dest_addr, dest_addr_len,
                            ctx, nullptr);
 
-    if (result == SOCKET_ERROR) {
-        int error = WSAGetLastError();
-        if (error != WSA_IO_PENDING) {
-            throw socket_exception(
-                std::format("WSASendTo failed: {} ({})", get_last_error_message(), error));
-        }
+    if (result == 0) {
+        if (out_bytes) *out_bytes = bytes_sent;
+        return true;
     }
+
+    int error = WSAGetLastError();
+    if (error != WSA_IO_PENDING) {
+        throw socket_exception(
+            std::format("WSASendTo failed: {} ({})", get_last_error_message(), error));
+    }
+    return false;
 }
 
 int send_sync(const unique_socket& sock, const char* data, size_t len, const sockaddr* dest_addr,
@@ -425,9 +443,11 @@ int send_sync(const unique_socket& sock, const char* data, size_t len, const soc
  *
  * This is the zero-copy variant of `post_send`: the caller has already placed
  * the payload into `ctx->buffer`, so no `memcpy` is performed.
+ *
+ * @return `true` if the send completed synchronously, `false` if pending.
  */
-void post_send_inplace(const unique_socket& sock, io_context* ctx, size_t len,
-                       const sockaddr* dest_addr, int dest_addr_len) {
+bool post_send_inplace(const unique_socket& sock, io_context* ctx, size_t len,
+                       const sockaddr* dest_addr, int dest_addr_len, DWORD* out_bytes) {
     ctx->operation = io_operation_type::send;
     ctx->wsa_buf.buf = ctx->buffer.data();
     ctx->wsa_buf.len = static_cast<ULONG>(len);
@@ -440,13 +460,17 @@ void post_send_inplace(const unique_socket& sock, io_context* ctx, size_t len,
     int result = WSASendTo(sock.get(), &ctx->wsa_buf, 1, &bytes_sent, 0, dest_addr, dest_addr_len,
                            ctx, nullptr);
 
-    if (result == SOCKET_ERROR) {
-        int error = WSAGetLastError();
-        if (error != WSA_IO_PENDING) {
-            throw socket_exception(
-                std::format("WSASendTo failed: {} ({})", get_last_error_message(), error));
-        }
+    if (result == 0) {
+        if (out_bytes) *out_bytes = bytes_sent;
+        return true;
     }
+
+    int error = WSAGetLastError();
+    if (error != WSA_IO_PENDING) {
+        throw socket_exception(
+            std::format("WSASendTo failed: {} ({})", get_last_error_message(), error));
+    }
+    return false;
 }
 
 /**
@@ -476,8 +500,13 @@ uint64_t get_timestamp_ns() {
     LARGE_INTEGER counter;
     QueryPerformanceCounter(&counter);
 
-    // Convert to nanoseconds
-    return static_cast<uint64_t>(counter.QuadPart * 1000000000ULL / frequency.QuadPart);
+    // Convert to nanoseconds using overflow-safe split arithmetic.
+    // counter.QuadPart * 1e9 can exceed uint64_t after ~8s of uptime at
+    // typical TSC-based QPC frequencies (2-3 GHz).
+    uint64_t ticks = static_cast<uint64_t>(counter.QuadPart);
+    uint64_t seconds = ticks / frequency.QuadPart;
+    uint64_t remainder = ticks % frequency.QuadPart;
+    return seconds * 1000000000ULL + remainder * 1000000000ULL / frequency.QuadPart;
 }
 
 /**

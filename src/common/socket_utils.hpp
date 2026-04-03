@@ -180,8 +180,9 @@ void associate_socket_with_iocp(const unique_socket& sock, unique_iocp& iocp,
  *              completion port on success).
  * @throws socket_exception on failure.
  */
-void set_file_completion_notification_modes(HANDLE handle,
-                                            UCHAR flags = FILE_SKIP_SET_EVENT_ON_HANDLE);
+void set_file_completion_notification_modes(
+    HANDLE handle,
+    UCHAR flags = FILE_SKIP_SET_EVENT_ON_HANDLE | FILE_SKIP_COMPLETION_PORT_ON_SUCCESS);
 
 /**
  * @brief Set the current thread's processor affinity.
@@ -235,25 +236,38 @@ void set_socket_option(const unique_socket& sock, int level, int optname, const 
 
 /**
  * @brief Post an asynchronous receive (WSARecvFrom) using the provided context.
+ *
+ * @param[out] out_bytes If non-null and the operation completes synchronously,
+ *             receives the number of bytes transferred.
+ * @return `true` when the operation completed synchronously (no IOCP
+ *         completion will be posted), `false` when pending or on error.
  */
-void post_recv(const unique_socket& sock, io_context* ctx);
+bool post_recv(const unique_socket& sock, io_context* ctx, DWORD* out_bytes = nullptr);
 
 /**
  * @brief Post an asynchronous send (WSASendTo) using the provided context.
  *
  * The `data` pointer is copied into the `ctx->buffer` prior to posting.
+ *
+ * @param[out] out_bytes If non-null and the operation completes synchronously,
+ *             receives the number of bytes transferred.
+ * @return `true` when the operation completed synchronously, `false` when pending.
  */
-void post_send(const unique_socket& sock, io_context* ctx, const char* data, size_t len,
-               const sockaddr* dest_addr, int dest_addr_len);
+bool post_send(const unique_socket& sock, io_context* ctx, const char* data, size_t len,
+               const sockaddr* dest_addr, int dest_addr_len, DWORD* out_bytes = nullptr);
 
 /**
  * @brief Post an asynchronous send (WSASendTo) using data already in `ctx->buffer`.
  *
  * Unlike `post_send`, this does not copy data — the buffer is assumed to already
  * contain the payload to send.
+ *
+ * @param[out] out_bytes If non-null and the operation completes synchronously,
+ *             receives the number of bytes transferred.
+ * @return `true` when the operation completed synchronously, `false` when pending.
  */
-void post_send_inplace(const unique_socket& sock, io_context* ctx, size_t len,
-                       const sockaddr* dest_addr, int dest_addr_len);
+bool post_send_inplace(const unique_socket& sock, io_context* ctx, size_t len,
+                       const sockaddr* dest_addr, int dest_addr_len, DWORD* out_bytes = nullptr);
 
 /**
  * @brief Synchronously send a UDP datagram using `sendto`.
