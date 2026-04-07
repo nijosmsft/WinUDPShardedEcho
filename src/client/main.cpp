@@ -46,6 +46,8 @@ std::atomic<bool> g_verbose{false};
 std::atomic<bool> g_start_sending{false};
 // Signal to stop sending but allow processing of outstanding replies
 std::atomic<bool> g_stop_sending{false};
+// Signal workers to discard and re-create their per-worker TDigests (warmup reset)
+std::atomic<bool> g_reset_tdigests{false};
 
 /**
  * @brief Signal handler that requests shutdown.
@@ -185,6 +187,12 @@ void tdigest_merge_thread() {
  */
 void post_rtt(std::unique_ptr<TDigest>& current_digest, uint64_t rotate_threshold,
               uint64_t rtt_ns) {
+    // Check for warmup reset signal — discard current digest so the worker
+    // creates a fresh one. This avoids the main thread touching the digest
+    // while we're using it (data race).
+    if (g_reset_tdigests.load(std::memory_order_relaxed) && current_digest) {
+        current_digest = nullptr;
+    }
     if (!current_digest) {
         current_digest = std::make_unique<TDigest>(100.0);
     }
@@ -205,6 +213,9 @@ void post_rtt(std::unique_ptr<TDigest>& current_digest, uint64_t rotate_threshol
  */
 void post_pacing(std::unique_ptr<TDigest>& current_digest, uint64_t rotate_threshold,
                  uint64_t pacing_ns) {
+    if (g_reset_tdigests.load(std::memory_order_relaxed) && current_digest) {
+        current_digest = nullptr;
+    }
     if (!current_digest) {
         current_digest = std::make_unique<TDigest>(100.0);
     }
@@ -862,7 +873,9 @@ int main(int argc, char* argv[]) try {
             w->max_rtt_ns.store(0);
         }
 
-        // Reset TDigests
+        // Reset TDigests — signal workers to discard their per-worker digests.
+        // Workers check g_reset_tdigests on the next sample and re-create.
+        // This avoids the main thread touching digests that workers are using.
         {
             std::lock_guard<std::mutex> lock(g_worker_contexts_mutex);
             g_worker_rtt_tdigests.clear();
@@ -870,10 +883,10 @@ int main(int argc, char* argv[]) try {
         }
         g_overall_rtt_tdigest.reset();
         g_overall_pacing_tdigest.reset();
-        for (auto& w : workers) {
-            if (w->curren_rtt_tdigest) w->curren_rtt_tdigest->reset();
-            if (w->current_pacing_tdigest) w->current_pacing_tdigest->reset();
-        }
+        g_reset_tdigests.store(true, std::memory_order_relaxed);
+        // Brief pause to let workers see the flag and discard their digests
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        g_reset_tdigests.store(false, std::memory_order_relaxed);
 
         std::cout << "Warmup complete, starting measurement.\n";
     }

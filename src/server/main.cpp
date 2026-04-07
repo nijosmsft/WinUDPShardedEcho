@@ -30,6 +30,7 @@
 
 #include "common/arg_parser.hpp"
 #include "common/socket_utils.hpp"
+#include "rio_worker.hpp"
 
 // Global flag for shutdown; set to true to request orderly termination.
 std::atomic<bool> g_shutdown{false};
@@ -342,6 +343,10 @@ int main(int argc, char* argv[]) try {
                       "Starting CPU ID; only CPUs >= this value are used (default: 0)");
     parser.add_option("sync-reply", 's', "0", false,
                       "Reply synchronously using sendto (default: async IO)");
+    parser.add_option("mode", 'm', "iocp", true,
+                      "I/O mode: iocp (default) or rio (Registered I/O)");
+    parser.add_option("rio-slots", 'R', "512", true,
+                      "RIO slots per socket (default: 512, try 2048-4096 for high PPS)");
     parser.add_option("help", 'h', "0", false, "Show this help");
     parser.parse(argc, argv);
 
@@ -358,6 +363,11 @@ int main(int argc, char* argv[]) try {
     const std::string duration_str = parser.get("duration");
     const std::string verbose_str = parser.get("verbose");
     const std::string sync_reply_str = parser.get("sync-reply");
+    const std::string mode_str = parser.get("mode");
+    const bool use_rio = (mode_str == "rio");
+    const std::string rio_slots_str = parser.get("rio-slots");
+    ULONG rio_slots = static_cast<ULONG>(std::strtoul(rio_slots_str.c_str(), nullptr, 10));
+    if (rio_slots == 0) rio_slots = RIO_DEFAULT_SLOTS;
     if (!verbose_str.empty() && verbose_str != "0") {
         g_verbose.store(true);
     }
@@ -410,6 +420,7 @@ int main(int argc, char* argv[]) try {
     }
 
     std::cout << std::format("Scalable UDP Echo Server\n");
+    std::cout << std::format("Mode: {}\n", use_rio ? "RIO (Registered I/O)" : "IOCP");
     std::cout << std::format("Port: {}\n", port);
     std::cout << std::format("Available processors: {}\n", num_processors);
     if (cpu_base > 0) {
@@ -428,6 +439,77 @@ int main(int argc, char* argv[]) try {
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
 
+    // ========== RIO MODE ==========
+    if (use_rio) {
+        // Create a temporary socket to load the RIO function table.
+        unique_socket probe_sock = create_rio_udp_socket(AF_INET);
+        RIO_EXTENSION_FUNCTION_TABLE rio = load_rio_function_table(probe_sock.get());
+        probe_sock.reset();
+
+        std::vector<std::unique_ptr<rio_worker_context>> rio_workers;
+
+        for (uint32_t wi = 0; wi < num_workers; ++wi) {
+            uint32_t cpu_id = cpu_list[wi];
+            for (int af : {AF_INET, AF_INET6}) {
+                auto ctx = std::make_unique<rio_worker_context>();
+                ctx->processor_id = cpu_id;
+                ctx->socket = create_rio_udp_socket(af);
+                set_socket_cpu_affinity(ctx->socket, static_cast<uint16_t>(cpu_id));
+                set_socket_option(ctx->socket, SOL_SOCKET, SO_RCVBUF,
+                                  reinterpret_cast<const char*>(&recvbuf), sizeof(recvbuf));
+                set_socket_option(ctx->socket, SOL_SOCKET, SO_SNDBUF,
+                                  reinterpret_cast<const char*>(&recvbuf), sizeof(recvbuf));
+                bind_socket(ctx->socket, static_cast<uint16_t>(port), af);
+                if (g_verbose.load())
+                    std::osyncstream(std::cout)
+                        << std::format("Created RIO socket for CPU {} ({})\n", cpu_id,
+                                       af == AF_INET ? "IPv4" : "IPv6");
+                rio_workers.push_back(std::move(ctx));
+            }
+        }
+
+        if (rio_workers.empty()) {
+            throw std::runtime_error("No RIO worker contexts created");
+        }
+
+        if (g_verbose.load() || rio_slots != RIO_DEFAULT_SLOTS)
+            std::cout << std::format("RIO slots per socket: {}\n", rio_slots);
+
+        // Start worker threads
+        for (auto& ctx : rio_workers) {
+            ctx->worker_thread = std::jthread(
+                [&rio, ctx_ptr = ctx.get(), rio_slots](std::stop_token) {
+                    rio_worker_thread_func(ctx_ptr, rio, g_shutdown, g_verbose.load(), rio_slots);
+                });
+        }
+
+        std::osyncstream(std::cout) << std::format(
+            "\nServer running on port {} (RIO mode). Press Ctrl+C to stop.\n\n", port);
+
+        std::thread duration_thread;
+        if (duration_sec > 0) {
+            duration_thread = std::thread([duration_sec]() {
+                std::this_thread::sleep_for(std::chrono::seconds(duration_sec));
+                g_shutdown.store(true);
+            });
+        }
+
+        std::thread rps_thread = create_rps_thread(rio_workers);
+
+        while (!g_shutdown.load()) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+
+        if (rps_thread.joinable()) rps_thread.join();
+        if (duration_thread.joinable()) duration_thread.join();
+
+        std::osyncstream(std::cout) << "\nShutting down...\n";
+        cleanup_workers(rio_workers);
+        print_final_stats(rio_workers);
+
+    } else {
+
+    // ========== IOCP MODE (existing) ==========
     std::vector<std::unique_ptr<server_worker_context>> workers;
 
     // Helper to create and initialize a single worker context for a given CPU id.
@@ -506,6 +588,8 @@ int main(int argc, char* argv[]) try {
     close_iocps(workers);
     cleanup_workers(workers);
     print_final_stats(workers);
+
+    } // end IOCP mode
 
     cleanup_winsock();
     return 0;
