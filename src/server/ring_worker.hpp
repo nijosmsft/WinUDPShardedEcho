@@ -1,0 +1,199 @@
+/**
+ * @file ring_worker.hpp
+ * @brief Socket Ring worker for the UDP echo server.
+ *
+ * Uses the afd.sys lock-free shared-memory ring for recv/send, bypassing
+ * both IOCP and RIO overhead. No per-packet kernel transition on the recv
+ * path (user polls CQ via atomic load), and sends are batched into a single
+ * FlushSend IOCTL.
+ *
+ * @copyright Copyright (c) 2026 WinUDPShardedEcho Contributors
+ * SPDX-License-Identifier: MIT
+ */
+
+#pragma once
+
+#include "common/socket_utils.hpp"
+#include "common/socket_ring.h"
+
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <format>
+#include <iostream>
+#include <syncstream>
+#include <thread>
+#include <vector>
+
+/// Default number of ring slots per worker.
+constexpr ULONG RING_DEFAULT_SLOTS = 512;
+
+/// Default slot size (must hold largest expected datagram).
+constexpr ULONG RING_DEFAULT_SLOT_SIZE = 2048;
+
+/**
+ * @brief Per-worker context for ring-based server processing.
+ *
+ * Same stats interface as server_worker_context / rio_worker_context so the
+ * existing RPS printer, final stats, and cleanup templates work unchanged.
+ */
+struct ring_worker_context {
+    uint32_t processor_id;
+    unique_socket socket;
+    SOCKET_RING ring{};        // Created before bind, used by worker thread
+    std::jthread worker_thread;
+    std::atomic<uint64_t> packets_received{0};
+    std::atomic<uint64_t> packets_sent{0};
+    std::atomic<uint64_t> bytes_received{0};
+    std::atomic<uint64_t> bytes_sent{0};
+};
+
+/**
+ * @brief Ring worker thread entrypoint for the echo server.
+ *
+ * Creates a socket ring, then loops:
+ *  1. Drain recv CQ (no syscall -- atomic load)
+ *  2. For each recv: alloc send slot, copy payload, submit send SQE
+ *  3. Return recv slots
+ *  4. Flush sends (one IOCTL for entire batch)
+ *  5. Arm + wait if CQ empty
+ */
+inline void ring_worker_thread_func(
+    ring_worker_context* ctx,
+    const std::atomic<bool>& shutdown_flag,
+    bool verbose)
+try {
+    set_thread_affinity(ctx->processor_id);
+
+    // Ring was already created in main() before bind.
+    SOCKET_RING* ring = &ctx->ring;
+
+    if (!SocketRingIsHealthy(ring)) {
+        throw socket_exception(
+            std::format("[CPU {}] Ring is not healthy at worker start", ctx->processor_id));
+    }
+
+    if (verbose) {
+        std::osyncstream(std::cout)
+            << std::format("[CPU {}] Ring worker started, {} recv slots, {}B each\n",
+                           ctx->processor_id, ring->RecvSlotCount, ring->RecvSlotSize);
+    }
+
+    constexpr ULONG FLUSH_BATCH = 8;   // Proven optimal: small enough to return quickly, large enough to amortize IOCTL
+    ULONG empty_polls = 0;
+
+    while (!shutdown_flag.load(std::memory_order_relaxed)) {
+        uint64_t local_recv = 0, local_sent = 0;
+        uint64_t local_bytes_recv = 0, local_bytes_sent = 0;
+        ULONG batch_sends = 0;
+
+        // 1. Check ring health first
+        if (!SocketRingIsHealthy(ring)) {
+            std::osyncstream(std::cerr)
+                << std::format("[CPU {}] Ring error flags=0x{:x}, shutting down\n",
+                               ctx->processor_id, (ULONG)ring->KernelCtrl->Flags);
+            break;
+        }
+
+        // 2. Drain recv CQ -- no syscall, just atomic loads
+        const SOCKET_RING_RECV_CQE* cqe;
+        while ((cqe = SocketRingRecvPoll(ring)) != nullptr) {
+            ULONG byte_count = cqe->ByteCount;
+            local_recv++;
+            local_bytes_recv += byte_count;
+
+            if (byte_count > 0) {
+                const unsigned char* recv_data = SocketRingRecvSlotPtr(ring, cqe);
+                ULONG send_slot = SocketRingAllocSendSlot(ring);
+                if (send_slot != SOCKET_RING_NO_SLOT) {
+                    unsigned char* send_data = SocketRingSendSlotPtr(ring, send_slot);
+                    memcpy(send_data, recv_data, byte_count);
+                    SocketRingSubmitSend(ring, send_slot, byte_count, &cqe->SourceAddress);
+                    local_sent++;
+                    local_bytes_sent += byte_count;
+                    batch_sends++;
+                }
+            }
+
+            SocketRingReturnRecv(ring);
+
+            // Flush sends periodically to keep pipeline flowing
+            if (batch_sends >= FLUSH_BATCH) {
+                SocketRingFlushSends(ring);
+                batch_sends = 0;
+                // Check health after flush — kernel may have set error
+                if (!SocketRingIsHealthy(ring)) {
+                    std::osyncstream(std::cerr)
+                        << std::format("[CPU {}] Ring error after flush, flags=0x{:x}\n",
+                                       ctx->processor_id, (ULONG)ring->KernelCtrl->Flags);
+                    goto ring_exit;
+                }
+            }
+        }
+
+        // 3. Flush remaining sends
+        if (batch_sends > 0) {
+            SocketRingFlushSends(ring);
+        }
+
+        // 4. Update counters
+        if (local_recv > 0) {
+            ctx->packets_received.fetch_add(local_recv, std::memory_order_relaxed);
+            ctx->packets_sent.fetch_add(local_sent, std::memory_order_relaxed);
+            ctx->bytes_received.fetch_add(local_bytes_recv, std::memory_order_relaxed);
+            ctx->bytes_sent.fetch_add(local_bytes_sent, std::memory_order_relaxed);
+            empty_polls = 0;
+        } else {
+            empty_polls++;
+            if (empty_polls <= 20000) {
+                // Spin for ~200us to cover inter-DPC gaps without syscall.
+                // ARM+WAIT wakeup on a VM costs 5-50us per transition,
+                // so spinning here keeps active CPUs responsive.
+                YieldProcessor();
+            } else {
+                // No data after extended spin — arm notification and wait.
+                // Only truly idle CPUs reach here, freeing host resources.
+                HRESULT hr = SocketRingArm(ring);
+                if (hr == S_FALSE) {
+                    // Data arrived between last poll and arm — loop back
+                    empty_polls = 0;
+                    continue;
+                }
+                if (FAILED(hr)) break;
+
+                // Wait for kernel to signal, or timeout for shutdown check
+                WaitForSingleObject(ring->Event, 50);
+                empty_polls = 0;
+            }
+        }
+    }
+ring_exit:
+
+    // Dump ring state for debugging
+    std::osyncstream(std::cerr) << std::format(
+        "[CPU {}] exit: flags=0x{:x} cq_tail={} cq_head={} sq_head={} sq_tail={} free_tail={} free_head={}\n",
+        ctx->processor_id,
+        (ULONG)ring->KernelCtrl->Flags,
+        (ULONG)ring->KernelCtrl->RecvCqTail,
+        (ULONG)ring->UserCtrl->RecvCqHead,
+        (ULONG)ring->KernelCtrl->SendSqHead,
+        (ULONG)ring->UserCtrl->SendSqTail,
+        (ULONG)ring->KernelCtrl->SendFreeTail,
+        (ULONG)ring->UserCtrl->SendFreeHead);
+
+    SocketRingDestroy(ring);
+
+    if (verbose) {
+        std::osyncstream(std::cout) << std::format(
+            "[CPU {}] Ring worker shutting down. Stats: recv={}, sent={}, "
+            "bytes_recv={}, bytes_sent={}\n",
+            ctx->processor_id, ctx->packets_received.load(), ctx->packets_sent.load(),
+            ctx->bytes_received.load(), ctx->bytes_sent.load());
+    }
+} catch (const std::exception& ex) {
+    std::osyncstream(std::cerr) << std::format("[CPU {}] Ring worker exception: {}\n",
+                                               ctx->processor_id, ex.what());
+} catch (...) {
+    std::osyncstream(std::cerr) << std::format("[CPU {}] Ring worker unknown exception\n",
+                                               ctx->processor_id);
+}

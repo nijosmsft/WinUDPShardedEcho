@@ -30,6 +30,7 @@
 
 #include "common/arg_parser.hpp"
 #include "common/socket_utils.hpp"
+#include "ring_worker.hpp"
 #include "rio_worker.hpp"
 
 // Global flag for shutdown; set to true to request orderly termination.
@@ -344,7 +345,7 @@ int main(int argc, char* argv[]) try {
     parser.add_option("sync-reply", 's', "0", false,
                       "Reply synchronously using sendto (default: async IO)");
     parser.add_option("mode", 'm', "iocp", true,
-                      "I/O mode: iocp (default) or rio (Registered I/O)");
+                      "I/O mode: iocp (default), rio (Registered I/O), or ring (Socket Ring)");
     parser.add_option("rio-slots", 'R', "512", true,
                       "RIO slots per socket (default: 512, try 2048-4096 for high PPS)");
     parser.add_option("help", 'h', "0", false, "Show this help");
@@ -365,6 +366,7 @@ int main(int argc, char* argv[]) try {
     const std::string sync_reply_str = parser.get("sync-reply");
     const std::string mode_str = parser.get("mode");
     const bool use_rio = (mode_str == "rio");
+    const bool use_ring = (mode_str == "ring");
     const std::string rio_slots_str = parser.get("rio-slots");
     ULONG rio_slots = static_cast<ULONG>(std::strtoul(rio_slots_str.c_str(), nullptr, 10));
     if (rio_slots == 0) rio_slots = RIO_DEFAULT_SLOTS;
@@ -420,7 +422,7 @@ int main(int argc, char* argv[]) try {
     }
 
     std::cout << std::format("Scalable UDP Echo Server\n");
-    std::cout << std::format("Mode: {}\n", use_rio ? "RIO (Registered I/O)" : "IOCP");
+    std::cout << std::format("Mode: {}\n", use_ring ? "Ring (Socket Ring)" : use_rio ? "RIO (Registered I/O)" : "IOCP");
     std::cout << std::format("Port: {}\n", port);
     std::cout << std::format("Available processors: {}\n", num_processors);
     if (cpu_base > 0) {
@@ -439,8 +441,74 @@ int main(int argc, char* argv[]) try {
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
 
+    // ========== RING MODE ==========
+    if (use_ring) {
+        std::vector<std::unique_ptr<ring_worker_context>> ring_workers;
+
+        for (uint32_t wi = 0; wi < num_workers; ++wi) {
+            uint32_t cpu_id = cpu_list[wi];
+            for (int af : {AF_INET, AF_INET6}) {
+                auto ctx = std::make_unique<ring_worker_context>();
+                ctx->processor_id = cpu_id;
+                ctx->socket = create_udp_socket(af);
+
+                HRESULT hr = SocketRingCreate(
+                    &ctx->ring, ctx->socket.get(),
+                    RING_DEFAULT_SLOTS, RING_DEFAULT_SLOT_SIZE,
+                    RING_DEFAULT_SLOTS, RING_DEFAULT_SLOT_SIZE);
+                if (FAILED(hr)) {
+                    throw std::runtime_error(
+                        std::format("[CPU {}] SocketRingCreate failed: 0x{:08x}",
+                                    cpu_id, static_cast<unsigned>(hr)));
+                }
+
+                set_socket_cpu_affinity(ctx->socket, static_cast<uint16_t>(cpu_id));
+                set_socket_option(ctx->socket, SOL_SOCKET, SO_RCVBUF,
+                                  reinterpret_cast<const char*>(&recvbuf), sizeof(recvbuf));
+                set_socket_option(ctx->socket, SOL_SOCKET, SO_SNDBUF,
+                                  reinterpret_cast<const char*>(&recvbuf), sizeof(recvbuf));
+                bind_socket(ctx->socket, static_cast<uint16_t>(port), af);
+                ring_workers.push_back(std::move(ctx));
+            }
+        }
+
+        if (ring_workers.empty()) {
+            throw std::runtime_error("No Ring worker contexts created");
+        }
+
+        std::cout << std::format("Ring slots per socket: {}\n", RING_DEFAULT_SLOTS);
+
+        for (auto& ctx : ring_workers) {
+            ctx->worker_thread = std::jthread(
+                [ctx_ptr = ctx.get()](std::stop_token) {
+                    ring_worker_thread_func(ctx_ptr, g_shutdown, g_verbose.load());
+                });
+        }
+
+        std::thread duration_thread;
+        if (duration_sec > 0) {
+            duration_thread = std::thread([duration_sec]() {
+                std::this_thread::sleep_for(std::chrono::seconds(duration_sec));
+                g_shutdown.store(true);
+            });
+        }
+
+        std::thread rps_thread = create_rps_thread(ring_workers);
+
+        while (!g_shutdown.load()) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+
+        if (rps_thread.joinable()) rps_thread.join();
+        if (duration_thread.joinable()) duration_thread.join();
+
+        std::osyncstream(std::cout) << "\nShutting down...\n";
+        cleanup_workers(ring_workers);
+        print_final_stats(ring_workers);
+    }
+
     // ========== RIO MODE ==========
-    if (use_rio) {
+    else if (use_rio) {
         // Create a temporary socket to load the RIO function table.
         unique_socket probe_sock = create_rio_udp_socket(AF_INET);
         RIO_EXTENSION_FUNCTION_TABLE rio = load_rio_function_table(probe_sock.get());
