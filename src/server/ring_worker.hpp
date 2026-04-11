@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstring>
 #include <format>
+#include <immintrin.h>
 #include <iostream>
 #include <syncstream>
 #include <thread>
@@ -79,8 +80,11 @@ try {
                            ctx->processor_id, ring->RecvSlotCount, ring->RecvSlotSize);
     }
 
-    constexpr ULONG FLUSH_BATCH = 8;   // Proven optimal: small enough to return quickly, large enough to amortize IOCTL
-    ULONG empty_polls = 0;
+    constexpr ULONG FLUSH_BATCH = 8;
+    constexpr ULONG PAUSE_SPINS = 128;    // ~1us of _mm_pause between DPC batches
+    constexpr ULONG MAX_IDLE_ROUNDS = 8;  // pause rounds before arm+wait
+
+    ULONG idle_rounds = 0;
 
     while (!shutdown_flag.load(std::memory_order_relaxed)) {
         uint64_t local_recv = 0, local_sent = 0;
@@ -95,7 +99,8 @@ try {
             break;
         }
 
-        // 2. Drain recv CQ -- no syscall, just atomic loads
+        // 2. Drain recv CQ — no syscall, just atomic loads.
+        //    Defer shared-memory updates to end of batch.
         const SOCKET_RING_RECV_CQE* cqe;
         while ((cqe = SocketRingRecvPoll(ring)) != nullptr) {
             ULONG byte_count = cqe->ByteCount;
@@ -121,7 +126,6 @@ try {
             if (batch_sends >= FLUSH_BATCH) {
                 SocketRingFlushSends(ring);
                 batch_sends = 0;
-                // Check health after flush — kernel may have set error
                 if (!SocketRingIsHealthy(ring)) {
                     std::osyncstream(std::cerr)
                         << std::format("[CPU {}] Ring error after flush, flags=0x{:x}\n",
@@ -136,34 +140,35 @@ try {
             SocketRingFlushSends(ring);
         }
 
-        // 4. Update counters
+        // 4. Update counters and adaptive polling
         if (local_recv > 0) {
             ctx->packets_received.fetch_add(local_recv, std::memory_order_relaxed);
             ctx->packets_sent.fetch_add(local_sent, std::memory_order_relaxed);
             ctx->bytes_received.fetch_add(local_bytes_recv, std::memory_order_relaxed);
             ctx->bytes_sent.fetch_add(local_bytes_sent, std::memory_order_relaxed);
-            empty_polls = 0;
+            idle_rounds = 0;
+            // Just got data — loop back immediately, next DPC batch likely imminent
         } else {
-            empty_polls++;
-            if (empty_polls <= 20000) {
-                // Spin for ~200us to cover inter-DPC gaps without syscall.
-                // ARM+WAIT wakeup on a VM costs 5-50us per transition,
-                // so spinning here keeps active CPUs responsive.
-                YieldProcessor();
+            idle_rounds++;
+            if (idle_rounds <= MAX_IDLE_ROUNDS) {
+                // Short pause burst (~1us) to bridge inter-DPC gap.
+                // Much cheaper than 20K YieldProcessor spins — fewer
+                // cache-line reads of RecvCqTail, and _mm_pause hints
+                // the CPU to save power on the spin.
+                for (ULONG p = 0; p < PAUSE_SPINS; p++) {
+                    _mm_pause();
+                }
             } else {
-                // No data after extended spin — arm notification and wait.
-                // Only truly idle CPUs reach here, freeing host resources.
+                // Truly idle — arm notification and wait.
                 HRESULT hr = SocketRingArm(ring);
                 if (hr == S_FALSE) {
-                    // Data arrived between last poll and arm — loop back
-                    empty_polls = 0;
+                    idle_rounds = 0;
                     continue;
                 }
                 if (FAILED(hr)) break;
 
-                // Wait for kernel to signal, or timeout for shutdown check
                 WaitForSingleObject(ring->Event, 50);
-                empty_polls = 0;
+                idle_rounds = 0;
             }
         }
     }
