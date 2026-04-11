@@ -348,6 +348,10 @@ int main(int argc, char* argv[]) try {
                       "I/O mode: iocp (default), rio, ring, or hybrid (cross-NUMA ring)");
     parser.add_option("rio-slots", 'R', "512", true,
                       "RIO slots per socket (default: 512, try 2048-4096 for high PPS)");
+    parser.add_option("send-cpu-start", 0, "", true,
+                      "Hybrid: first CPU for send helpers (default: auto)");
+    parser.add_option("send-cpu-end", 0, "", true,
+                      "Hybrid: last CPU for send helpers inclusive (default: auto)");
     parser.add_option("help", 'h', "0", false, "Show this help");
     parser.parse(argc, argv);
 
@@ -368,6 +372,8 @@ int main(int argc, char* argv[]) try {
     const bool use_rio = (mode_str == "rio");
     const bool use_ring = (mode_str == "ring");
     const bool use_hybrid = (mode_str == "hybrid");
+    const std::string send_cpu_start_str = parser.get("send-cpu-start");
+    const std::string send_cpu_end_str = parser.get("send-cpu-end");
     const std::string rio_slots_str = parser.get("rio-slots");
     ULONG rio_slots = static_cast<ULONG>(std::strtoul(rio_slots_str.c_str(), nullptr, 10));
     if (rio_slots == 0) rio_slots = RIO_DEFAULT_SLOTS;
@@ -523,30 +529,35 @@ int main(int argc, char* argv[]) try {
 
     // ========== HYBRID MODE (cross-NUMA recv/send split) ==========
     else if (use_hybrid) {
-        // Recv workers from cpu_list (--cpu-base / --cores / --ignore-cpus)
-        // Send helpers on the OTHER NUMA node, one per physical core (even CPUs).
+        // Recv workers from cpu_list (--cpu-base / --cores).
+        // Send helpers from --send-cpu-start to --send-cpu-end inclusive.
+        // 1:1 mapping: recv[0]->send[0], recv[1]->send[1], ...
+        // If more recv workers than send helpers, extras run as normal ring (recv+send).
 
-        ULONG recv_numa_node = SocketRingGetNumaNode(cpu_list[0]);
-        // Build send CPU list: even CPUs on the other NUMA node (1 per physical core)
-        std::vector<uint32_t> send_cpu_list;
-        for (uint32_t c = 0; c < num_processors; c += 2) {  // even CPUs only
-            if (SocketRingGetNumaNode(c) != recv_numa_node) {
-                send_cpu_list.push_back(c);
-            }
+        // Parse send CPU range
+        if (send_cpu_start_str.empty() || send_cpu_end_str.empty()) {
+            throw std::invalid_argument("Hybrid mode requires --send-cpu-start and --send-cpu-end");
         }
-
-        const uint32_t pairs = (num_workers < static_cast<uint32_t>(send_cpu_list.size()))
-                                ? num_workers : static_cast<uint32_t>(send_cpu_list.size());
+        uint32_t send_cpu_start = static_cast<uint32_t>(std::strtol(send_cpu_start_str.c_str(), nullptr, 10));
+        uint32_t send_cpu_end = static_cast<uint32_t>(std::strtol(send_cpu_end_str.c_str(), nullptr, 10));
+        if (send_cpu_end < send_cpu_start || send_cpu_end >= num_processors) {
+            throw std::invalid_argument("Invalid --send-cpu-start/--send-cpu-end range");
+        }
+        uint32_t num_send = send_cpu_end - send_cpu_start + 1;
+        uint32_t num_paired = (num_workers < num_send) ? num_workers : num_send;
 
         std::vector<std::unique_ptr<ring_worker_context>> recv_workers;
         std::vector<std::unique_ptr<send_helper_context>> send_helpers;
         std::vector<SPSC_QUEUE*> spsc_queues;
+        // ring_workers for unpaired recv workers (recv+send on same CPU)
+        std::vector<std::unique_ptr<ring_worker_context>> ring_workers;
 
-        for (uint32_t i = 0; i < pairs; i++) {
+        // Create paired recv+send workers
+        for (uint32_t i = 0; i < num_paired; i++) {
             uint32_t recv_cpu = cpu_list[i];
-            uint32_t send_cpu = send_cpu_list[i];
+            uint32_t send_cpu = send_cpu_start + i;
 
-            // --- Recv worker (Node 1) ---
+            // --- Recv worker ---
             auto rctx = std::make_unique<ring_worker_context>();
             rctx->processor_id = recv_cpu;
             rctx->socket = create_udp_socket(AF_INET);
@@ -575,11 +586,11 @@ int main(int argc, char* argv[]) try {
             }
             spsc_queues.push_back(spsc);
 
-            // --- Send helper (Node 0) ---
+            // --- Send helper ---
             auto sctx = std::make_unique<send_helper_context>();
             sctx->processor_id = send_cpu;
             sctx->socket = create_udp_socket(AF_INET);
-            set_socket_cpu_affinity(sctx->socket, static_cast<uint16_t>(recv_cpu));  // same RSS CPU for routing
+            set_socket_cpu_affinity(sctx->socket, static_cast<uint16_t>(recv_cpu));
             set_thread_affinity(send_cpu);
             HRESULT hr2 = SocketRingCreate(
                 &sctx->ring, sctx->socket.get(),
@@ -599,24 +610,63 @@ int main(int argc, char* argv[]) try {
             send_helpers.push_back(std::move(sctx));
         }
 
-        std::cout << std::format("Hybrid: {} recv workers (NUMA {}) + {} send helpers (NUMA {})\n",
-                                 pairs, recv_numa_node, pairs,
-                                 SocketRingGetNumaNode(send_cpu_list[0]));
+        // Create unpaired recv workers (no send helper — run as normal ring)
+        for (uint32_t i = num_paired; i < num_workers; i++) {
+            uint32_t recv_cpu = cpu_list[i];
+            auto rctx = std::make_unique<ring_worker_context>();
+            rctx->processor_id = recv_cpu;
+            rctx->socket = create_udp_socket(AF_INET);
+            set_socket_cpu_affinity(rctx->socket, static_cast<uint16_t>(recv_cpu));
+            set_thread_affinity(recv_cpu);
+            UCHAR recv_numa = static_cast<UCHAR>(SocketRingGetNumaNode(recv_cpu));
+            HRESULT hr = SocketRingCreate(
+                &rctx->ring, rctx->socket.get(),
+                RING_DEFAULT_SLOTS, RING_DEFAULT_SLOT_SIZE,
+                RING_DEFAULT_SLOTS, RING_DEFAULT_SLOT_SIZE,
+                recv_numa);
+            if (FAILED(hr)) {
+                throw std::runtime_error(std::format(
+                    "[CPU {}] Ring create failed: 0x{:08x}", recv_cpu, (unsigned)hr));
+            }
+            set_socket_option(rctx->socket, SOL_SOCKET, SO_RCVBUF,
+                              reinterpret_cast<const char*>(&recvbuf), sizeof(recvbuf));
+            bind_socket(rctx->socket, static_cast<uint16_t>(port), AF_INET);
+            ring_workers.push_back(std::move(rctx));
+        }
+
+        std::cout << std::format("Hybrid: {} paired (recv {}-{} -> send {}-{})",
+                                 num_paired, cpu_list[0], cpu_list[num_paired - 1],
+                                 send_cpu_start, send_cpu_start + num_paired - 1);
+        if (!ring_workers.empty()) {
+            std::cout << std::format(" + {} unpaired ring workers ({}-{})",
+                                     ring_workers.size(),
+                                     ring_workers.front()->processor_id,
+                                     ring_workers.back()->processor_id);
+        }
+        std::cout << "\n";
         std::cout << std::format("Ring slots per socket: {}\n", RING_DEFAULT_SLOTS);
 
         // Start send helpers first (consumers)
-        for (uint32_t i = 0; i < pairs; i++) {
+        for (uint32_t i = 0; i < num_paired; i++) {
             send_helpers[i]->worker_thread = std::jthread(
                 [ctx = send_helpers[i].get()](std::stop_token) {
                     send_helper_func(ctx, g_shutdown, g_verbose.load());
                 });
         }
 
-        // Start recv workers (producers)
-        for (uint32_t i = 0; i < pairs; i++) {
+        // Start paired recv workers (producers)
+        for (uint32_t i = 0; i < num_paired; i++) {
             recv_workers[i]->worker_thread = std::jthread(
                 [ctx = recv_workers[i].get(), spsc = spsc_queues[i]](std::stop_token) {
                     recv_only_worker_func(ctx, spsc, g_shutdown, g_verbose.load());
+                });
+        }
+
+        // Start unpaired ring workers (recv+send on same CPU)
+        for (auto& w : ring_workers) {
+            w->worker_thread = std::jthread(
+                [ctx = w.get()](std::stop_token) {
+                    ring_worker_thread_func(ctx, g_shutdown, g_verbose.load());
                 });
         }
 
@@ -629,12 +679,13 @@ int main(int argc, char* argv[]) try {
         }
 
         // RPS thread — report combined recv+send stats
-        std::thread rps_thread([&recv_workers, &send_helpers]() {
+        std::thread rps_thread([&recv_workers, &send_helpers, &ring_workers]() {
             uint64_t prev_recv = 0, prev_sent = 0;
             while (!g_shutdown.load()) {
                 std::this_thread::sleep_for(std::chrono::seconds(1));
                 uint64_t total_recv = 0, total_sent = 0;
                 for (auto& w : recv_workers) total_recv += w->packets_received.load();
+                for (auto& w : ring_workers) { total_recv += w->packets_received.load(); total_sent += w->packets_sent.load(); }
                 for (auto& w : send_helpers) total_sent += w->packets_sent.load();
                 std::osyncstream(std::cout) << std::format(
                     "[RPS] recv={} send={}\n", total_recv - prev_recv, total_sent - prev_sent);
@@ -656,10 +707,13 @@ int main(int argc, char* argv[]) try {
         // Wait for threads to finish
         for (auto& w : recv_workers) if (w->worker_thread.joinable()) w->worker_thread.join();
         for (auto& w : send_helpers) if (w->worker_thread.joinable()) w->worker_thread.join();
+        for (auto& w : ring_workers) if (w->worker_thread.joinable()) w->worker_thread.join();
 
         // Print stats
         uint64_t total_recv = 0, total_sent = 0, total_br = 0, total_bs = 0;
         for (auto& w : recv_workers) { total_recv += w->packets_received.load(); total_br += w->bytes_received.load(); }
+        for (auto& w : ring_workers) { total_recv += w->packets_received.load(); total_br += w->bytes_received.load();
+                                       total_sent += w->packets_sent.load(); total_bs += w->bytes_sent.load(); }
         for (auto& w : send_helpers) { total_sent += w->packets_sent.load(); total_bs += w->bytes_sent.load(); }
         std::cout << std::format("\nFinal: recv={} sent={} bytes_recv={} bytes_sent={}\n",
                                  total_recv, total_sent, total_br, total_bs);
