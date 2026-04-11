@@ -523,21 +523,28 @@ int main(int argc, char* argv[]) try {
 
     // ========== HYBRID MODE (cross-NUMA recv/send split) ==========
     else if (use_hybrid) {
-        // Recv workers on NIC-local NUMA node (Group 1 = CPUs 40-78 even)
-        // Send helpers on remote NUMA node (Group 0 = CPUs 0-38 even)
-        // Each recv worker pairs with one send helper via SPSC queue.
+        // Recv workers from cpu_list (--cpu-base / --cores / --ignore-cpus)
+        // Send helpers on the OTHER NUMA node, one per physical core (even CPUs).
 
-        constexpr uint32_t RECV_NODE_BASE = 40;  // First CPU on NIC-local node
-        constexpr uint32_t SEND_NODE_BASE = 0;   // First CPU on remote node
-        const uint32_t pairs = (num_workers < 20u) ? num_workers : 20u;  // max 20 RSS queues
+        ULONG recv_numa_node = SocketRingGetNumaNode(cpu_list[0]);
+        // Build send CPU list: even CPUs on the other NUMA node (1 per physical core)
+        std::vector<uint32_t> send_cpu_list;
+        for (uint32_t c = 0; c < num_processors; c += 2) {  // even CPUs only
+            if (SocketRingGetNumaNode(c) != recv_numa_node) {
+                send_cpu_list.push_back(c);
+            }
+        }
+
+        const uint32_t pairs = (num_workers < static_cast<uint32_t>(send_cpu_list.size()))
+                                ? num_workers : static_cast<uint32_t>(send_cpu_list.size());
 
         std::vector<std::unique_ptr<ring_worker_context>> recv_workers;
         std::vector<std::unique_ptr<send_helper_context>> send_helpers;
         std::vector<SPSC_QUEUE*> spsc_queues;
 
         for (uint32_t i = 0; i < pairs; i++) {
-            uint32_t recv_cpu = RECV_NODE_BASE + i * 2;  // even CPUs on Node 1
-            uint32_t send_cpu = SEND_NODE_BASE + i * 2;  // even CPUs on Node 0
+            uint32_t recv_cpu = cpu_list[i];
+            uint32_t send_cpu = send_cpu_list[i];
 
             // --- Recv worker (Node 1) ---
             auto rctx = std::make_unique<ring_worker_context>();
@@ -592,8 +599,9 @@ int main(int argc, char* argv[]) try {
             send_helpers.push_back(std::move(sctx));
         }
 
-        std::cout << std::format("Hybrid: {} recv workers (Node 1) + {} send helpers (Node 0)\n",
-                                 pairs, pairs);
+        std::cout << std::format("Hybrid: {} recv workers (NUMA {}) + {} send helpers (NUMA {})\n",
+                                 pairs, recv_numa_node, pairs,
+                                 SocketRingGetNumaNode(send_cpu_list[0]));
         std::cout << std::format("Ring slots per socket: {}\n", RING_DEFAULT_SLOTS);
 
         // Start send helpers first (consumers)

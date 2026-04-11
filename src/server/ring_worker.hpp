@@ -366,8 +366,15 @@ try {
             if (idle_rounds <= MAX_IDLE_ROUNDS) {
                 for (ULONG p = 0; p < PAUSE_SPINS; p++) _mm_pause();
             } else {
-                // No arm/wait for SPSC — just sleep briefly
-                Sleep(0);
+                // Arm + wait: producer will signal only when armed
+                WriteRelease(&spsc->Armed, 1);
+                MemoryBarrier();
+                // Re-check after arming (avoid lost-wake race)
+                if (SpscAvailable(spsc) > 0) {
+                    InterlockedExchange(&spsc->Armed, 0);
+                } else {
+                    WaitForSingleObject(spsc->NotifyEvent, 50);
+                }
                 idle_rounds = 0;
             }
         }

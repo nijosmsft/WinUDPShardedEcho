@@ -25,6 +25,8 @@ typedef struct _SPSC_ENTRY {
 typedef struct DECLSPEC_ALIGN(64) _SPSC_QUEUE {
     DECLSPEC_ALIGN(64) volatile LONG Tail;  /* producer writes */
     DECLSPEC_ALIGN(64) volatile LONG Head;  /* consumer writes */
+    DECLSPEC_ALIGN(64) volatile LONG Armed; /* consumer sets when about to sleep */
+    HANDLE NotifyEvent;                      /* signaled by producer only when Armed */
     SPSC_ENTRY Entries[SPSC_CAPACITY];
 } SPSC_QUEUE;
 
@@ -37,6 +39,7 @@ SpscCreate(ULONG numaNode)
         MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE, numaNode);
     if (q) {
         memset(q, 0, sizeof(SPSC_QUEUE));
+        q->NotifyEvent = CreateEventW(NULL, FALSE, FALSE, NULL); /* auto-reset */
     }
     return q;
 }
@@ -45,6 +48,7 @@ static inline void
 SpscDestroy(SPSC_QUEUE* q)
 {
     if (q) {
+        if (q->NotifyEvent) CloseHandle(q->NotifyEvent);
         VirtualFree(q, 0, MEM_RELEASE);
     }
 }
@@ -71,6 +75,11 @@ SpscTryEnqueue(
     memcpy(e->Payload, payload, e->ByteCount);
 
     WriteRelease(&q->Tail, tail + 1);
+    /* Only signal if consumer is waiting */
+    if (ReadAcquire(&q->Armed)) {
+        InterlockedExchange(&q->Armed, 0);
+        SetEvent(q->NotifyEvent);
+    }
     return TRUE;
 }
 
