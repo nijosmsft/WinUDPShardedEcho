@@ -249,6 +249,31 @@ SocketRingIoctl(
  * API: Create
  * ===================================================================== */
 
+/* Helper: get NUMA node for a given global processor index.
+ * Handles multi-group systems (>64 LPs) correctly. */
+static inline ULONG
+SocketRingGetNumaNode(ULONG processorId)
+{
+    USHORT nodeNumber = 0;
+    PROCESSOR_NUMBER procNum = {0};
+
+    /* Map global index to (group, number) by walking groups. */
+    WORD groupCount = GetActiveProcessorGroupCount();
+    ULONG remaining = processorId;
+    for (WORD g = 0; g < groupCount; g++) {
+        DWORD cnt = GetActiveProcessorCount(g);
+        if (remaining < cnt) {
+            procNum.Group = g;
+            procNum.Number = (UCHAR)remaining;
+            break;
+        }
+        remaining -= cnt;
+    }
+
+    GetNumaProcessorNodeEx(&procNum, &nodeNumber);
+    return (ULONG)nodeNumber;
+}
+
 static inline HRESULT
 SocketRingCreate(
     SOCKET_RING* ring,
@@ -256,32 +281,52 @@ SocketRingCreate(
     ULONG recvSlotCount,
     ULONG recvSlotSize,
     ULONG sendSlotCount,
-    ULONG sendSlotSize
+    ULONG sendSlotSize,
+    ULONG numaNode       /* pass -1 (((ULONG)-1)) for default / non-NUMA-aware */
     )
 {
     HRESULT hr;
     SOCKET_RING_CREATE_PARAMS params;
     SOCKET_RING_CREATE_OUTPUT output;
     ULONG sendSqSize, sendPoolSize;
+    BOOL useNuma = (numaNode != ((ULONG)-1));
 
     memset(ring, 0, sizeof(*ring));
     ring->Socket = sock;
 
-    /* Allocate user-owned regions */
-    ring->UserCtrl = (volatile SOCKET_RING_USER_CTRL*)VirtualAlloc(
-        NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    /* Allocate user-owned regions — NUMA-local when requested */
+    if (useNuma) {
+        ring->UserCtrl = (volatile SOCKET_RING_USER_CTRL*)VirtualAllocExNuma(
+            GetCurrentProcess(), NULL, 4096,
+            MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE, numaNode);
+    } else {
+        ring->UserCtrl = (volatile SOCKET_RING_USER_CTRL*)VirtualAlloc(
+            NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    }
     if (!ring->UserCtrl) return E_OUTOFMEMORY;
     memset((void*)ring->UserCtrl, 0, 4096);
 
     sendSqSize = sendSlotCount * sizeof(SOCKET_RING_SEND_SQE);
-    ring->SendSq = (SOCKET_RING_SEND_SQE*)VirtualAlloc(
-        NULL, sendSqSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (useNuma) {
+        ring->SendSq = (SOCKET_RING_SEND_SQE*)VirtualAllocExNuma(
+            GetCurrentProcess(), NULL, sendSqSize,
+            MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE, numaNode);
+    } else {
+        ring->SendSq = (SOCKET_RING_SEND_SQE*)VirtualAlloc(
+            NULL, sendSqSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    }
     if (!ring->SendSq) return E_OUTOFMEMORY;
     memset(ring->SendSq, 0, sendSqSize);
 
     sendPoolSize = sendSlotCount * sendSlotSize;
-    ring->SendPool = (unsigned char*)VirtualAlloc(
-        NULL, sendPoolSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (useNuma) {
+        ring->SendPool = (unsigned char*)VirtualAllocExNuma(
+            GetCurrentProcess(), NULL, sendPoolSize,
+            MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE, numaNode);
+    } else {
+        ring->SendPool = (unsigned char*)VirtualAlloc(
+            NULL, sendPoolSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    }
     if (!ring->SendPool) return E_OUTOFMEMORY;
 
     /* Build IOCTL params */

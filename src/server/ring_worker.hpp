@@ -15,6 +15,7 @@
 
 #include "common/socket_utils.hpp"
 #include "common/socket_ring.h"
+#include "common/spsc_queue.h"
 
 #include <atomic>
 #include <cstdint>
@@ -201,4 +202,184 @@ ring_exit:
 } catch (...) {
     std::osyncstream(std::cerr) << std::format("[CPU {}] Ring worker unknown exception\n",
                                                ctx->processor_id);
+}
+
+// =======================================================================
+// Hybrid NUMA mode: recv-only worker + send helper
+// =======================================================================
+
+/**
+ * @brief Context for a send helper thread on the remote NUMA node.
+ */
+struct send_helper_context {
+    uint32_t processor_id;           // Node 0 CPU
+    unique_socket socket;            // Separate socket for sending
+    SOCKET_RING ring{};              // Separate ring for send path
+    SPSC_QUEUE* spsc{nullptr};       // Shared with recv worker (allocated on this node)
+    std::jthread worker_thread;
+    std::atomic<uint64_t> packets_sent{0};
+    std::atomic<uint64_t> bytes_sent{0};
+};
+
+/**
+ * @brief Recv-only worker on NIC-local NUMA node.
+ *
+ * Polls recv CQ, copies payload+metadata into SPSC queue for the paired
+ * send helper on the remote node. Does NO send work — frees DPC budget.
+ */
+inline void recv_only_worker_func(
+    ring_worker_context* ctx,
+    SPSC_QUEUE* spsc,
+    const std::atomic<bool>& shutdown_flag,
+    bool verbose)
+try {
+    set_thread_affinity(ctx->processor_id);
+    SOCKET_RING* ring = &ctx->ring;
+
+    if (verbose) {
+        std::osyncstream(std::cout) << std::format(
+            "[CPU {}] Recv-only worker started\n", ctx->processor_id);
+    }
+
+    constexpr ULONG PAUSE_SPINS = 128;
+    constexpr ULONG MAX_IDLE_ROUNDS = 8;
+    ULONG idle_rounds = 0;
+
+    while (!shutdown_flag.load(std::memory_order_relaxed)) {
+        if (!SocketRingIsHealthy(ring)) break;
+
+        uint64_t local_recv = 0, local_bytes = 0;
+        const SOCKET_RING_RECV_CQE* cqe;
+
+        while ((cqe = SocketRingRecvPoll(ring)) != nullptr) {
+            ULONG byte_count = cqe->ByteCount;
+            local_recv++;
+            local_bytes += byte_count;
+
+            if (byte_count > 0) {
+                const unsigned char* data = SocketRingRecvSlotPtr(ring, cqe);
+                // Enqueue inline payload + metadata to SPSC (remote write, pipelined)
+                SpscTryEnqueue(spsc, byte_count, &cqe->SourceAddress, data);
+            }
+
+            SocketRingReturnRecv(ring);
+        }
+
+        if (local_recv > 0) {
+            ctx->packets_received.fetch_add(local_recv, std::memory_order_relaxed);
+            ctx->bytes_received.fetch_add(local_bytes, std::memory_order_relaxed);
+            idle_rounds = 0;
+        } else {
+            idle_rounds++;
+            if (idle_rounds <= MAX_IDLE_ROUNDS) {
+                for (ULONG p = 0; p < PAUSE_SPINS; p++) _mm_pause();
+            } else {
+                HRESULT hr = SocketRingArm(ring);
+                if (hr == S_FALSE) { idle_rounds = 0; continue; }
+                if (FAILED(hr)) break;
+                WaitForSingleObject(ring->Event, 50);
+                idle_rounds = 0;
+            }
+        }
+    }
+
+    SocketRingDestroy(ring);
+    if (verbose) {
+        std::osyncstream(std::cout) << std::format(
+            "[CPU {}] Recv-only worker done, recv={}\n",
+            ctx->processor_id, ctx->packets_received.load());
+    }
+} catch (const std::exception& ex) {
+    std::osyncstream(std::cerr) << std::format("[CPU {}] Recv worker exception: {}\n",
+                                               ctx->processor_id, ex.what());
+}
+
+/**
+ * @brief Send helper on remote NUMA node.
+ *
+ * Polls SPSC queue for packets from the paired recv worker, copies payload
+ * to local send slot, submits via its own socket ring, flushes in batches.
+ */
+inline void send_helper_func(
+    send_helper_context* ctx,
+    const std::atomic<bool>& shutdown_flag,
+    bool verbose)
+try {
+    set_thread_affinity(ctx->processor_id);
+    SOCKET_RING* ring = &ctx->ring;
+    SPSC_QUEUE* spsc = ctx->spsc;
+
+    if (verbose) {
+        std::osyncstream(std::cout) << std::format(
+            "[CPU {}] Send helper started\n", ctx->processor_id);
+    }
+
+    constexpr ULONG FLUSH_BATCH = 8;
+    constexpr ULONG PAUSE_SPINS = 128;
+    constexpr ULONG MAX_IDLE_ROUNDS = 16;
+    ULONG idle_rounds = 0;
+
+    while (!shutdown_flag.load(std::memory_order_relaxed)) {
+        if (!SocketRingIsHealthy(ring)) break;
+
+        uint64_t local_sent = 0, local_bytes = 0;
+        ULONG batch_sends = 0;
+
+        const SPSC_ENTRY* entry;
+        while ((entry = SpscPeek(spsc)) != nullptr) {
+            ULONG send_slot = SocketRingAllocSendSlot(ring);
+            if (send_slot == SOCKET_RING_NO_SLOT) {
+                // No free send slots — flush and retry
+                if (batch_sends > 0) {
+                    SocketRingFlushSends(ring);
+                    batch_sends = 0;
+                }
+                send_slot = SocketRingAllocSendSlot(ring);
+                if (send_slot == SOCKET_RING_NO_SLOT) break;
+            }
+
+            unsigned char* send_data = SocketRingSendSlotPtr(ring, send_slot);
+            memcpy(send_data, entry->Payload, entry->ByteCount);
+            SocketRingSubmitSend(ring, send_slot, entry->ByteCount, &entry->SrcAddr);
+            local_sent++;
+            local_bytes += entry->ByteCount;
+            batch_sends++;
+
+            SpscConsume(spsc);
+
+            if (batch_sends >= FLUSH_BATCH) {
+                SocketRingFlushSends(ring);
+                batch_sends = 0;
+            }
+        }
+
+        if (batch_sends > 0) {
+            SocketRingFlushSends(ring);
+        }
+
+        if (local_sent > 0) {
+            ctx->packets_sent.fetch_add(local_sent, std::memory_order_relaxed);
+            ctx->bytes_sent.fetch_add(local_bytes, std::memory_order_relaxed);
+            idle_rounds = 0;
+        } else {
+            idle_rounds++;
+            if (idle_rounds <= MAX_IDLE_ROUNDS) {
+                for (ULONG p = 0; p < PAUSE_SPINS; p++) _mm_pause();
+            } else {
+                // No arm/wait for SPSC — just sleep briefly
+                Sleep(0);
+                idle_rounds = 0;
+            }
+        }
+    }
+
+    SocketRingDestroy(ring);
+    if (verbose) {
+        std::osyncstream(std::cout) << std::format(
+            "[CPU {}] Send helper done, sent={}\n",
+            ctx->processor_id, ctx->packets_sent.load());
+    }
+} catch (const std::exception& ex) {
+    std::osyncstream(std::cerr) << std::format("[CPU {}] Send helper exception: {}\n",
+                                               ctx->processor_id, ex.what());
 }

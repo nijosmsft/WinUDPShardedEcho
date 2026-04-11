@@ -345,7 +345,7 @@ int main(int argc, char* argv[]) try {
     parser.add_option("sync-reply", 's', "0", false,
                       "Reply synchronously using sendto (default: async IO)");
     parser.add_option("mode", 'm', "iocp", true,
-                      "I/O mode: iocp (default), rio (Registered I/O), or ring (Socket Ring)");
+                      "I/O mode: iocp (default), rio, ring, or hybrid (cross-NUMA ring)");
     parser.add_option("rio-slots", 'R', "512", true,
                       "RIO slots per socket (default: 512, try 2048-4096 for high PPS)");
     parser.add_option("help", 'h', "0", false, "Show this help");
@@ -367,6 +367,7 @@ int main(int argc, char* argv[]) try {
     const std::string mode_str = parser.get("mode");
     const bool use_rio = (mode_str == "rio");
     const bool use_ring = (mode_str == "ring");
+    const bool use_hybrid = (mode_str == "hybrid");
     const std::string rio_slots_str = parser.get("rio-slots");
     ULONG rio_slots = static_cast<ULONG>(std::strtoul(rio_slots_str.c_str(), nullptr, 10));
     if (rio_slots == 0) rio_slots = RIO_DEFAULT_SLOTS;
@@ -422,7 +423,7 @@ int main(int argc, char* argv[]) try {
     }
 
     std::cout << std::format("Scalable UDP Echo Server\n");
-    std::cout << std::format("Mode: {}\n", use_ring ? "Ring (Socket Ring)" : use_rio ? "RIO (Registered I/O)" : "IOCP");
+    std::cout << std::format("Mode: {}\n", use_hybrid ? "Hybrid (cross-NUMA ring)" : use_ring ? "Ring (Socket Ring)" : use_rio ? "RIO (Registered I/O)" : "IOCP");
     std::cout << std::format("Port: {}\n", port);
     std::cout << std::format("Available processors: {}\n", num_processors);
     if (cpu_base > 0) {
@@ -452,17 +453,30 @@ int main(int argc, char* argv[]) try {
                 ctx->processor_id = cpu_id;
                 ctx->socket = create_udp_socket(af);
 
+                // Set CPU affinity BEFORE creating the ring so the kernel
+                // knows the target processor for NUMA-local allocation.
+                set_socket_cpu_affinity(ctx->socket, static_cast<uint16_t>(cpu_id));
+
+                // Temporarily pin this thread to the target CPU so the
+                // CreateRing IOCTL runs on the right NUMA node. The kernel's
+                // pool allocator defaults to the current processor's node.
+                set_thread_affinity(cpu_id);
+
+                UCHAR numaNode = SocketRingGetNumaNode(static_cast<USHORT>(cpu_id));
                 HRESULT hr = SocketRingCreate(
                     &ctx->ring, ctx->socket.get(),
                     RING_DEFAULT_SLOTS, RING_DEFAULT_SLOT_SIZE,
-                    RING_DEFAULT_SLOTS, RING_DEFAULT_SLOT_SIZE);
+                    RING_DEFAULT_SLOTS, RING_DEFAULT_SLOT_SIZE,
+                    numaNode);
+                // Thread affinity will be re-set on next loop iteration or
+                // by the worker thread — no explicit restore needed.
+
                 if (FAILED(hr)) {
                     throw std::runtime_error(
                         std::format("[CPU {}] SocketRingCreate failed: 0x{:08x}",
                                     cpu_id, static_cast<unsigned>(hr)));
                 }
 
-                set_socket_cpu_affinity(ctx->socket, static_cast<uint16_t>(cpu_id));
                 set_socket_option(ctx->socket, SOL_SOCKET, SO_RCVBUF,
                                   reinterpret_cast<const char*>(&recvbuf), sizeof(recvbuf));
                 set_socket_option(ctx->socket, SOL_SOCKET, SO_SNDBUF,
@@ -505,6 +519,145 @@ int main(int argc, char* argv[]) try {
         std::osyncstream(std::cout) << "\nShutting down...\n";
         cleanup_workers(ring_workers);
         print_final_stats(ring_workers);
+    }
+
+    // ========== HYBRID MODE (cross-NUMA recv/send split) ==========
+    else if (use_hybrid) {
+        // Recv workers on NIC-local NUMA node (Group 1 = CPUs 40-78 even)
+        // Send helpers on remote NUMA node (Group 0 = CPUs 0-38 even)
+        // Each recv worker pairs with one send helper via SPSC queue.
+
+        constexpr uint32_t RECV_NODE_BASE = 40;  // First CPU on NIC-local node
+        constexpr uint32_t SEND_NODE_BASE = 0;   // First CPU on remote node
+        const uint32_t pairs = (num_workers < 20u) ? num_workers : 20u;  // max 20 RSS queues
+
+        std::vector<std::unique_ptr<ring_worker_context>> recv_workers;
+        std::vector<std::unique_ptr<send_helper_context>> send_helpers;
+        std::vector<SPSC_QUEUE*> spsc_queues;
+
+        for (uint32_t i = 0; i < pairs; i++) {
+            uint32_t recv_cpu = RECV_NODE_BASE + i * 2;  // even CPUs on Node 1
+            uint32_t send_cpu = SEND_NODE_BASE + i * 2;  // even CPUs on Node 0
+
+            // --- Recv worker (Node 1) ---
+            auto rctx = std::make_unique<ring_worker_context>();
+            rctx->processor_id = recv_cpu;
+            rctx->socket = create_udp_socket(AF_INET);
+            set_socket_cpu_affinity(rctx->socket, static_cast<uint16_t>(recv_cpu));
+            set_thread_affinity(recv_cpu);
+            UCHAR recv_numa = static_cast<UCHAR>(SocketRingGetNumaNode(recv_cpu));
+            HRESULT hr = SocketRingCreate(
+                &rctx->ring, rctx->socket.get(),
+                RING_DEFAULT_SLOTS, RING_DEFAULT_SLOT_SIZE,
+                RING_DEFAULT_SLOTS, RING_DEFAULT_SLOT_SIZE,
+                recv_numa);
+            if (FAILED(hr)) {
+                throw std::runtime_error(std::format(
+                    "[CPU {}] Recv ring create failed: 0x{:08x}", recv_cpu, (unsigned)hr));
+            }
+            set_socket_option(rctx->socket, SOL_SOCKET, SO_RCVBUF,
+                              reinterpret_cast<const char*>(&recvbuf), sizeof(recvbuf));
+            bind_socket(rctx->socket, static_cast<uint16_t>(port), AF_INET);
+
+            // --- SPSC queue (allocated on send node for consumer-local reads) ---
+            ULONG send_numa = SocketRingGetNumaNode(send_cpu);
+            SPSC_QUEUE* spsc = SpscCreate(send_numa);
+            if (!spsc) {
+                throw std::runtime_error(std::format(
+                    "[CPU {}] SPSC create failed", send_cpu));
+            }
+            spsc_queues.push_back(spsc);
+
+            // --- Send helper (Node 0) ---
+            auto sctx = std::make_unique<send_helper_context>();
+            sctx->processor_id = send_cpu;
+            sctx->socket = create_udp_socket(AF_INET);
+            set_socket_cpu_affinity(sctx->socket, static_cast<uint16_t>(recv_cpu));  // same RSS CPU for routing
+            set_thread_affinity(send_cpu);
+            HRESULT hr2 = SocketRingCreate(
+                &sctx->ring, sctx->socket.get(),
+                RING_DEFAULT_SLOTS, RING_DEFAULT_SLOT_SIZE,
+                RING_DEFAULT_SLOTS, RING_DEFAULT_SLOT_SIZE,
+                send_numa);
+            if (FAILED(hr2)) {
+                throw std::runtime_error(std::format(
+                    "[CPU {}] Send ring create failed: 0x{:08x}", send_cpu, (unsigned)hr2));
+            }
+            set_socket_option(sctx->socket, SOL_SOCKET, SO_SNDBUF,
+                              reinterpret_cast<const char*>(&recvbuf), sizeof(recvbuf));
+            bind_socket(sctx->socket, static_cast<uint16_t>(port), AF_INET);
+            sctx->spsc = spsc;
+
+            recv_workers.push_back(std::move(rctx));
+            send_helpers.push_back(std::move(sctx));
+        }
+
+        std::cout << std::format("Hybrid: {} recv workers (Node 1) + {} send helpers (Node 0)\n",
+                                 pairs, pairs);
+        std::cout << std::format("Ring slots per socket: {}\n", RING_DEFAULT_SLOTS);
+
+        // Start send helpers first (consumers)
+        for (uint32_t i = 0; i < pairs; i++) {
+            send_helpers[i]->worker_thread = std::jthread(
+                [ctx = send_helpers[i].get()](std::stop_token) {
+                    send_helper_func(ctx, g_shutdown, g_verbose.load());
+                });
+        }
+
+        // Start recv workers (producers)
+        for (uint32_t i = 0; i < pairs; i++) {
+            recv_workers[i]->worker_thread = std::jthread(
+                [ctx = recv_workers[i].get(), spsc = spsc_queues[i]](std::stop_token) {
+                    recv_only_worker_func(ctx, spsc, g_shutdown, g_verbose.load());
+                });
+        }
+
+        std::thread duration_thread;
+        if (duration_sec > 0) {
+            duration_thread = std::thread([duration_sec]() {
+                std::this_thread::sleep_for(std::chrono::seconds(duration_sec));
+                g_shutdown.store(true);
+            });
+        }
+
+        // RPS thread — report combined recv+send stats
+        std::thread rps_thread([&recv_workers, &send_helpers]() {
+            uint64_t prev_recv = 0, prev_sent = 0;
+            while (!g_shutdown.load()) {
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+                uint64_t total_recv = 0, total_sent = 0;
+                for (auto& w : recv_workers) total_recv += w->packets_received.load();
+                for (auto& w : send_helpers) total_sent += w->packets_sent.load();
+                std::osyncstream(std::cout) << std::format(
+                    "[RPS] recv={} send={}\n", total_recv - prev_recv, total_sent - prev_sent);
+                prev_recv = total_recv;
+                prev_sent = total_sent;
+            }
+        });
+
+        while (!g_shutdown.load()) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+
+        if (rps_thread.joinable()) rps_thread.join();
+        if (duration_thread.joinable()) duration_thread.join();
+
+        std::osyncstream(std::cout) << "\nShutting down...\n";
+        g_shutdown.store(true);
+
+        // Wait for threads to finish
+        for (auto& w : recv_workers) if (w->worker_thread.joinable()) w->worker_thread.join();
+        for (auto& w : send_helpers) if (w->worker_thread.joinable()) w->worker_thread.join();
+
+        // Print stats
+        uint64_t total_recv = 0, total_sent = 0, total_br = 0, total_bs = 0;
+        for (auto& w : recv_workers) { total_recv += w->packets_received.load(); total_br += w->bytes_received.load(); }
+        for (auto& w : send_helpers) { total_sent += w->packets_sent.load(); total_bs += w->bytes_sent.load(); }
+        std::cout << std::format("\nFinal: recv={} sent={} bytes_recv={} bytes_sent={}\n",
+                                 total_recv, total_sent, total_br, total_bs);
+
+        // Cleanup SPSC queues
+        for (auto* q : spsc_queues) SpscDestroy(q);
     }
 
     // ========== RIO MODE ==========
