@@ -80,6 +80,15 @@ if(WIN32)
     target_link_libraries(echo_client PRIVATE ws2_32)
 endif()
 
+# Release build: aggressive optimisation + whole-program optimisation (LTCG)
+# /Zi generates PDBs for debuggability; /DEBUG:FULL emits full debug info in the PDB.
+if(MSVC)
+    target_compile_options(echo_server PRIVATE $<$<CONFIG:Release>:/Ob3 /GL /Zi>)
+    target_link_options(echo_server PRIVATE $<$<CONFIG:Release>:/LTCG /DEBUG:FULL>)
+    target_compile_options(echo_client PRIVATE $<$<CONFIG:Release>:/Ob3 /GL /Zi>)
+    target_link_options(echo_client PRIVATE $<$<CONFIG:Release>:/LTCG /DEBUG:FULL>)
+endif()
+
 # If requested, enable MSVC AddressSanitizer for echo_server
 if(ENABLE_MSVC_ADDRESS_SANITIZER AND MSVC)
     set_target_properties(echo_client PROPERTIES VS_GLOBAL_EnableASAN "true")
