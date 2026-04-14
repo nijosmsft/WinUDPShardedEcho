@@ -40,6 +40,10 @@ SpscCreate(ULONG numaNode)
     if (q) {
         memset(q, 0, sizeof(SPSC_QUEUE));
         q->NotifyEvent = CreateEventW(NULL, FALSE, FALSE, NULL); /* auto-reset */
+        if (!q->NotifyEvent) {
+            VirtualFree(q, 0, MEM_RELEASE);
+            return NULL;
+        }
     }
     return q;
 }

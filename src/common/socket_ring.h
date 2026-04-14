@@ -28,6 +28,7 @@
 #include <winternl.h>
 #include <assert.h>
 #include <string.h>
+#include <intsafe.h>
 
 /* NtDeviceIoControlFile - bypass Winsock to talk directly to afd.sys */
 typedef NTSTATUS (NTAPI *PFN_NtDeviceIoControlFile)(
@@ -306,7 +307,9 @@ SocketRingCreate(
     if (!ring->UserCtrl) return E_OUTOFMEMORY;
     memset((void*)ring->UserCtrl, 0, 4096);
 
-    sendSqSize = sendSlotCount * sizeof(SOCKET_RING_SEND_SQE);
+    if (FAILED(ULongMult(sendSlotCount, (ULONG)sizeof(SOCKET_RING_SEND_SQE), &sendSqSize))) {
+        hr = E_OUTOFMEMORY; goto fail_cleanup;
+    }
     if (useNuma) {
         ring->SendSq = (SOCKET_RING_SEND_SQE*)VirtualAllocExNuma(
             GetCurrentProcess(), NULL, sendSqSize,
@@ -315,10 +318,12 @@ SocketRingCreate(
         ring->SendSq = (SOCKET_RING_SEND_SQE*)VirtualAlloc(
             NULL, sendSqSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     }
-    if (!ring->SendSq) return E_OUTOFMEMORY;
+    if (!ring->SendSq) { hr = E_OUTOFMEMORY; goto fail_cleanup; }
     memset(ring->SendSq, 0, sendSqSize);
 
-    sendPoolSize = sendSlotCount * sendSlotSize;
+    if (FAILED(ULongMult(sendSlotCount, sendSlotSize, &sendPoolSize))) {
+        hr = E_OUTOFMEMORY; goto fail_cleanup;
+    }
     if (useNuma) {
         ring->SendPool = (unsigned char*)VirtualAllocExNuma(
             GetCurrentProcess(), NULL, sendPoolSize,
@@ -327,7 +332,7 @@ SocketRingCreate(
         ring->SendPool = (unsigned char*)VirtualAlloc(
             NULL, sendPoolSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     }
-    if (!ring->SendPool) return E_OUTOFMEMORY;
+    if (!ring->SendPool) { hr = E_OUTOFMEMORY; goto fail_cleanup; }
 
     /* Build IOCTL params */
     memset(&params, 0, sizeof(params));
@@ -347,12 +352,7 @@ SocketRingCreate(
 
     hr = SocketRingIoctl(sock, &params, sizeof(params),
                          &output, sizeof(output), NULL);
-    if (FAILED(hr)) {
-        VirtualFree((void*)ring->UserCtrl, 0, MEM_RELEASE);
-        VirtualFree(ring->SendSq, 0, MEM_RELEASE);
-        VirtualFree(ring->SendPool, 0, MEM_RELEASE);
-        return hr;
-    }
+    if (FAILED(hr)) { goto fail_cleanup; }
 
     /* Store kernel-mapped pointers */
     ring->KernelCtrl   = (volatile SOCKET_RING_KERNEL_CTRL*)output.KernelCtrlUserVa;
@@ -376,6 +376,12 @@ SocketRingCreate(
     ring->LocalFreeHead = 0;
 
     return S_OK;
+
+fail_cleanup:
+    if (ring->SendPool) { VirtualFree(ring->SendPool, 0, MEM_RELEASE); ring->SendPool = NULL; }
+    if (ring->SendSq)   { VirtualFree(ring->SendSq, 0, MEM_RELEASE);   ring->SendSq = NULL; }
+    if (ring->UserCtrl)  { VirtualFree((void*)ring->UserCtrl, 0, MEM_RELEASE); ring->UserCtrl = NULL; }
+    return hr;
 }
 
 /* =====================================================================

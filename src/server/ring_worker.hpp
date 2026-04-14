@@ -48,6 +48,7 @@ struct ring_worker_context {
     std::atomic<uint64_t> packets_sent{0};
     std::atomic<uint64_t> bytes_received{0};
     std::atomic<uint64_t> bytes_sent{0};
+    std::atomic<uint64_t> spsc_drops{0};
 };
 
 /**
@@ -84,6 +85,7 @@ try {
     constexpr ULONG FLUSH_BATCH = 8;
     constexpr ULONG PAUSE_SPINS = 128;    // ~1us of _mm_pause between DPC batches
     constexpr ULONG MAX_IDLE_ROUNDS = 8;  // pause rounds before arm+wait
+    const ULONG sendSlotSize = ring->SendSlotSize;  // cache to avoid hot-path struct read
 
     ULONG idle_rounds = 0;
 
@@ -113,10 +115,11 @@ try {
                 ULONG send_slot = SocketRingAllocSendSlot(ring);
                 if (send_slot != SOCKET_RING_NO_SLOT) {
                     unsigned char* send_data = SocketRingSendSlotPtr(ring, send_slot);
-                    memcpy(send_data, recv_data, byte_count);
-                    SocketRingSubmitSend(ring, send_slot, byte_count, &cqe->SourceAddress);
+                    ULONG copy_len = (byte_count <= sendSlotSize) ? byte_count : sendSlotSize;
+                    memcpy(send_data, recv_data, copy_len);
+                    SocketRingSubmitSend(ring, send_slot, copy_len, &cqe->SourceAddress);
                     local_sent++;
-                    local_bytes_sent += byte_count;
+                    local_bytes_sent += copy_len;
                     batch_sends++;
                 }
             }
@@ -248,7 +251,7 @@ try {
     while (!shutdown_flag.load(std::memory_order_relaxed)) {
         if (!SocketRingIsHealthy(ring)) break;
 
-        uint64_t local_recv = 0, local_bytes = 0;
+        uint64_t local_recv = 0, local_bytes = 0, local_drops = 0;
         const SOCKET_RING_RECV_CQE* cqe;
 
         while ((cqe = SocketRingRecvPoll(ring)) != nullptr) {
@@ -258,8 +261,9 @@ try {
 
             if (byte_count > 0) {
                 const unsigned char* data = SocketRingRecvSlotPtr(ring, cqe);
-                // Enqueue inline payload + metadata to SPSC (remote write, pipelined)
-                SpscTryEnqueue(spsc, byte_count, &cqe->SourceAddress, data);
+                if (!SpscTryEnqueue(spsc, byte_count, &cqe->SourceAddress, data)) {
+                    local_drops++;
+                }
             }
 
             SocketRingReturnRecv(ring);
@@ -268,6 +272,9 @@ try {
         if (local_recv > 0) {
             ctx->packets_received.fetch_add(local_recv, std::memory_order_relaxed);
             ctx->bytes_received.fetch_add(local_bytes, std::memory_order_relaxed);
+            if (local_drops > 0) {
+                ctx->spsc_drops.fetch_add(local_drops, std::memory_order_relaxed);
+            }
             idle_rounds = 0;
         } else {
             idle_rounds++;
@@ -317,6 +324,7 @@ try {
     constexpr ULONG FLUSH_BATCH = 8;
     constexpr ULONG PAUSE_SPINS = 128;
     constexpr ULONG MAX_IDLE_ROUNDS = 16;
+    const ULONG sendSlotSize = ring->SendSlotSize;
     ULONG idle_rounds = 0;
 
     while (!shutdown_flag.load(std::memory_order_relaxed)) {
@@ -339,10 +347,11 @@ try {
             }
 
             unsigned char* send_data = SocketRingSendSlotPtr(ring, send_slot);
-            memcpy(send_data, entry->Payload, entry->ByteCount);
-            SocketRingSubmitSend(ring, send_slot, entry->ByteCount, &entry->SrcAddr);
+            ULONG copy_len = (entry->ByteCount <= sendSlotSize) ? entry->ByteCount : sendSlotSize;
+            memcpy(send_data, entry->Payload, copy_len);
+            SocketRingSubmitSend(ring, send_slot, copy_len, &entry->SrcAddr);
             local_sent++;
-            local_bytes += entry->ByteCount;
+            local_bytes += copy_len;
             batch_sends++;
 
             SpscConsume(spsc);
