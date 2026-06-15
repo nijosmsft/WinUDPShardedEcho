@@ -203,12 +203,53 @@ void set_thread_affinity(uint32_t processor_id) {
 /**
  * @brief Return the number of logical processors available to the system.
  *
+ * Uses `GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)` so that all processor
+ * groups are counted on multi-socket / >64-LP systems. The legacy
+ * `GetSystemInfo().dwNumberOfProcessors` reports only the caller's processor
+ * group and would silently cap workers to a single NUMA node on dual-socket
+ * boxes. Falls back to `GetSystemInfo` if `GetActiveProcessorCount` returns 0.
+ *
  * @return Number of logical processors.
  */
 uint32_t get_processor_count() {
-    SYSTEM_INFO sys_info;
-    GetSystemInfo(&sys_info);
-    return sys_info.dwNumberOfProcessors;
+    DWORD count = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (count == 0) {
+        // Fallback to single-group count if the multi-group API fails for any
+        // reason. dwNumberOfProcessors is the caller's-group count.
+        SYSTEM_INFO sys_info;
+        GetSystemInfo(&sys_info);
+        return sys_info.dwNumberOfProcessors;
+    }
+    return count;
+}
+
+scoped_thread_affinity::scoped_thread_affinity(uint32_t processor_id) {
+    // Save the current thread's group affinity so we can restore it on
+    // destruction. Failure here is non-fatal (e.g. on environments without
+    // group affinity support); we proceed without saving and the destructor
+    // will become a no-op.
+    if (GetThreadGroupAffinity(GetCurrentThread(), &previous_)) {
+        // Re-uses set_thread_affinity() so we share the global-LP ->
+        // (group, within-group index) resolution logic with everywhere else.
+        set_thread_affinity(processor_id);
+        active_ = true;
+    } else {
+        // Don't silently swallow this. set_thread_affinity would also fail
+        // and throw, so we mirror that behavior.
+        throw socket_exception(std::format(
+            "GetThreadGroupAffinity failed for processor {}: {}", processor_id,
+            get_last_error_message()));
+    }
+}
+
+scoped_thread_affinity::~scoped_thread_affinity() {
+    if (active_) {
+        // Best-effort restore. We intentionally do not throw from the
+        // destructor; if restore fails the worst case is that the calling
+        // thread remains pinned to the last-used processor, which is acceptable
+        // for our setup-loop use case (the loop re-pins per iteration).
+        SetThreadGroupAffinity(GetCurrentThread(), &previous_, nullptr);
+    }
 }
 
 /**

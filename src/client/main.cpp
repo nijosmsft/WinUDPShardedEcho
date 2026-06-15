@@ -666,7 +666,14 @@ int main(int argc, char* argv[]) try {
         std::memcpy(&ctx->server_addr, &server_addr_storage, static_cast<size_t>(server_addr_len));
         ctx->server_addr_len = server_addr_len;
 
-        // Create multiple UDP sockets for this worker, each bound to its own ephemeral port
+        // Create multiple UDP sockets for this worker, each bound to its own ephemeral port.
+        // Pin the setup thread to the target processor's group BEFORE creating /
+        // affinitizing / binding sockets so that tcpip.sys's SIO_CPU_AFFINITY
+        // payload is resolved against the correct processor group. Without this,
+        // sockets targeting CPUs in another group (e.g. NUMA-1 on a >64-LP system)
+        // would be silently mis-affinitized against the main thread's group.
+        scoped_thread_affinity pin{i};
+
         for (int sidx = 0; sidx < sockets_per_worker; ++sidx) {
             auto sock = create_udp_socket(server_family);
 

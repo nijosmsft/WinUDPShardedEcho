@@ -195,6 +195,35 @@ void set_thread_affinity(uint32_t processor_id);
 uint32_t get_processor_count();
 
 /**
+ * @brief RAII helper that pins the current thread to a specific logical processor
+ *        and restores the previous group affinity on destruction.
+ *
+ * Used during socket setup to ensure that `WSAIoctl(SIO_CPU_AFFINITY, ...)` and
+ * subsequent `bind()` calls run with the calling thread in the correct
+ * processor group. Without this, tcpip.sys resolves the SIO_CPU_AFFINITY
+ * payload against the setup thread's current group (typically group 0), which
+ * silently mis-affinitizes any socket whose target CPU lives in another
+ * processor group (e.g. NUMA-1 on systems with >64 logical processors).
+ *
+ * Construct on a stack local, then create / affinitize / bind the socket; the
+ * destructor restores the thread's previous group affinity automatically. The
+ * type is non-copyable and non-movable.
+ */
+class scoped_thread_affinity {
+   public:
+    explicit scoped_thread_affinity(uint32_t processor_id);
+    ~scoped_thread_affinity();
+    scoped_thread_affinity(const scoped_thread_affinity&) = delete;
+    scoped_thread_affinity& operator=(const scoped_thread_affinity&) = delete;
+    scoped_thread_affinity(scoped_thread_affinity&&) = delete;
+    scoped_thread_affinity& operator=(scoped_thread_affinity&&) = delete;
+
+   private:
+    GROUP_AFFINITY previous_{};
+    bool active_ = false;
+};
+
+/**
  * @brief Bind a UDP socket to the given port and address family.
  *
  * Throws `socket_exception` on failure.

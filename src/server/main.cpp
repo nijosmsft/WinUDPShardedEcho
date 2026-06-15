@@ -398,6 +398,16 @@ int main(int argc, char* argv[]) try {
         auto ctx = std::make_unique<server_worker_context>();
         ctx->processor_id = cpu_id;
 
+        // Pin the setup thread to the target processor's group BEFORE creating /
+        // affinitizing / binding the socket. tcpip.sys's SIO_CPU_AFFINITY
+        // interprets its USHORT payload as the WITHIN-GROUP index of the
+        // CURRENT thread's group; without this pin, every socket would be
+        // affinitized against the main thread's group (typically group 0) and
+        // sockets targeting CPUs in another group (e.g. NUMA-1) would silently
+        // be mis-affinitized or rejected. The destructor restores the main
+        // thread's previous group affinity at scope exit.
+        scoped_thread_affinity pin{cpu_id};
+
         ctx->socket = create_udp_socket(address_family);
 
         set_socket_cpu_affinity(ctx->socket, static_cast<uint16_t>(cpu_id));
